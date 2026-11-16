@@ -1,0 +1,37 @@
+{
+  "suite": "dma_tiny_read_surface_v1",
+  "description": "Directional HBM-to-SBUF DMA read calibration for tiny transfers (4-64 bytes per partition), complementing dma_partition_surface.",
+  "warmup": 10,
+  "iters": 100,
+  "benchmarks": [
+    {
+      "name": "dma_tiny_read_surface_v1",
+      "kind": "dma_bandwidth",
+      "dtype": "float32",
+      "repeat": 4,
+      "modes": [
+        "hbm_to_sbuf_stream"
+      ],
+      "matrix": {
+        "p": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64,
+          128
+        ],
+        "f": [
+          1,
+          2,
+          4,
+          8,
+          15,
+          16
+        ]
+      }
+    }
+  ]
+}

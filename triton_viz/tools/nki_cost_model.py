@@ -1786,6 +1786,54 @@ class InitializerCalibration:
         return value_ns
 
 
+@dataclass(frozen=True)
+class ObservedMemsetLaw:
+    """Opt-in: duration of compiler-selected Vector MEMSET instructions, base + per_element * F.
+
+    F is the element count per partition of the destination view. The coefficients and the admitted range come from a recorded fit over
+    Explorer instruction rows of compiled agent kernels (scripts/memset_law_fit.py in the harness repository): every observed MEMSET of an
+    fp32 SBUF destination ran on the Vector engine with a duration that is an affine function of F, independent of the partition count.
+    Unobserved destinations (other dtypes, PSUM, sizes outside the observed range, non-contiguous views of unknown ISA lowering) stay unpriced.
+    """
+    base_ns: float
+    per_element_ns: float
+    free_min: int
+    free_max: int
+    max_partitions: int = 128
+    engine: str = "vector"
+
+    @classmethod
+    def from_json(cls, path):
+        value = json.loads(Path(path).read_text())
+        law, adm, ev = value.get('law') or {}, value.get('admitted') or {}, value.get('evidence') or {}
+        if (value.get('schema') != 'nki-observed-memset-law-v1' or value.get('device') != 'inf2-trn1' or value.get('engine') != 'vector' or
+                adm.get('dtypes_in_isa') != ['fp32'] or ev.get('engines') != {'Vector': ev.get('memset_instructions')} or
+                not isinstance(ev.get('memset_instructions'), int) or ev['memset_instructions'] < 1000 or
+                ev.get('max_rel_residual', 1.0) > 0.02):
+            raise ValueError('invalid observed MEMSET law artifact')
+        for key in ('base_ns', 'per_element_ns'):
+            if type(law.get(key)) not in (int, float) or not math.isfinite(law[key]) or law[key] < 0:
+                raise ValueError('invalid observed MEMSET law coefficient')
+        return cls(float(law['base_ns']), float(law['per_element_ns']), int(adm['free_min']), int(adm['free_max']),
+                   int(adm.get('max_channels', 128)))
+
+    def instruction_ns(self, event):
+        fail = 'Unpriced memory initializer: outside the observed compiler MEMSET law'
+        shape = event.get('output_shape')
+        if (event.get('op') != 'memory_fill' or event.get('api_op') != 'memset' or event.get('output_memory') != 'sbuf' or
+                event.get('engine') not in ('unknown', 'vector') or event.get('output_dtype') not in ('float32', 'int32', 'uint32') or event.get('output_partition_axis') != 0 or
+                not isinstance(shape, list) or len(shape) < 2 or any(type(x) is not int or x <= 0 for x in shape) or
+                shape[0] > self.max_partitions or event.get('fusion_group') is not None or
+                'scheduler_duration_override_ns' in event):
+            raise ValueError(fail)
+        free = 1
+        for x in shape[1:]:
+            free *= x
+        if not self.free_min <= free <= self.free_max:
+            raise ValueError(fail)
+        return self.base_ns + self.per_element_ns * free
+
+
 @dataclass
 class CostModel:
     """Placeholder analytical cost model (units: nanoseconds).
@@ -1815,6 +1863,7 @@ class CostModel:
     # the measured single-instruction cost instead of the hardcoded VectorE fit.
     compute_calibration: ComputeCalibration | None = None
     initializer_calibration: InitializerCalibration | None = None
+    observed_memset_law: ObservedMemsetLaw | None = None  # opt-in, see ObservedMemsetLaw
     # Experimental what-if only: do not interpret as a compiler prediction.
     full_overwrite_version_scenario: bool = False
     # Opt-in consumer-visible instruction latency (dependent chains); None keeps the
@@ -2070,6 +2119,8 @@ class CostModel:
         op = event.get("op")
         if op == "memory_fill":
             if self.initializer_calibration is None:
+                if self.observed_memset_law is not None:
+                    return self.observed_memset_law.instruction_ns(event)
                 raise ValueError("Unpriced memory initializer: independent fill calibration required")
             return self.initializer_calibration.instruction_ns(event)
         if op == "compute" and event.get("api_op") in ("nc_n_gather", "iota"):
@@ -3188,6 +3239,7 @@ def simulate(
     # calibrated contribution so replay can compare like with like.
     engine_runtime_baseline_ns: dict[str, float] = {}
     dma_surface_matches: Counter[str] = Counter()
+    dma_ood_geometries: Counter[tuple] = Counter()
     dma_calibration_paths: Counter[str] = Counter()
     dma_surface_max_log_distance = 0.0
     if tensor_startup_ns > 0:
@@ -3236,6 +3288,9 @@ def simulate(
             lookup = model.dma_lookup(event)
             dma_calibration_paths[str(lookup["path"])] += 1
             dma_surface_matches[str(lookup["match"])] += 1
+            if str(lookup["match"]) == "ood_clamped":
+                dma_ood_geometries[(str(event.get("mem_src", "")).lower() + "->" + str(event.get("mem_dst", "")).lower(),
+                                    int(event.get("partition_count") or 0), int(event.get("free_bytes_per_partition") or 0))] += 1
             dma_surface_max_log_distance = max(
                 dma_surface_max_log_distance,
                 float(lookup.get("log_distance") or 0.0),
@@ -3578,6 +3633,10 @@ def simulate(
             "dma_surface_ood_count": float(
                 dma_surface_matches.get("ood_clamped", 0)
             ),
+            "dma_surface_ood_geometries": [
+                {"direction": k[0], "partitions": k[1], "free_bytes_per_partition": k[2], "count": v}
+                for k, v in dma_ood_geometries.most_common(12)
+            ],
             "dma_surface_interpolated_count": float(
                 dma_surface_matches.get("interpolated", 0)
             ),
