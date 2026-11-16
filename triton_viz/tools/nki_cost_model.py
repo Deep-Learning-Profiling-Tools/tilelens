@@ -1834,6 +1834,26 @@ class ObservedMemsetLaw:
         return self.base_ns + self.per_element_ns * free
 
 
+@dataclass(frozen=True)
+class FusedReductionReadout:
+    """Opt-in: constant Scalar-engine occupancy of the ACTIVATION_READ_ACCUMULATOR instruction after a fused activation reduction.
+
+    From recorded Explorer profiles of compiled agent kernels (scripts/readout_law_fit.py in the harness repository): the fused ACTIVATE takes
+    as long as a plain ACTIVATE of the same size, and the readout instruction takes a constant ~89 ns on the Scalar engine.
+    """
+    readout_ns: float
+
+    @classmethod
+    def from_json(cls, path):
+        value = json.loads(Path(path).read_text()); ev = value.get('evidence') or {}
+        if (value.get('schema') != 'nki-observed-fused-reduction-readout-v1' or value.get('engine') != 'scalar' or
+                ev.get('engines') != {'Scalar': ev.get('readout_instructions')} or not isinstance(ev.get('readout_instructions'), int) or
+                ev['readout_instructions'] < 1000 or type(value.get('readout_ns')) not in (int, float) or
+                not math.isfinite(value['readout_ns']) or not 0 < value['readout_ns'] < 1000):
+            raise ValueError('invalid fused-reduction readout artifact')
+        return cls(float(value['readout_ns']))
+
+
 @dataclass
 class CostModel:
     """Placeholder analytical cost model (units: nanoseconds).
@@ -1864,6 +1884,7 @@ class CostModel:
     compute_calibration: ComputeCalibration | None = None
     initializer_calibration: InitializerCalibration | None = None
     observed_memset_law: ObservedMemsetLaw | None = None  # opt-in, see ObservedMemsetLaw
+    fused_reduction_readout: FusedReductionReadout | None = None  # opt-in, see FusedReductionReadout
     # Experimental what-if only: do not interpret as a compiler prediction.
     full_overwrite_version_scenario: bool = False
     # Opt-in consumer-visible instruction latency (dependent chains); None keeps the
@@ -2116,6 +2137,13 @@ class CostModel:
 
     def cost_ns(self, event: dict[str, Any]) -> float:
         """Return the estimated duration in ns for one trace event."""
+        ns = self._cost_ns_base(event)
+        if (self.fused_reduction_readout is not None and event.get("op") == "compute" and
+                "reduction" in (event.get("output_roles") or [])):
+            ns += self.fused_reduction_readout.readout_ns
+        return ns
+
+    def _cost_ns_base(self, event: dict[str, Any]) -> float:
         op = event.get("op")
         if op == "memory_fill":
             if self.initializer_calibration is None:
