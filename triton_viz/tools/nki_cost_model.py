@@ -51,6 +51,10 @@ class DmaCalibrationSurface:
     """Measured aggregate GB/s indexed by (partitions, free bytes/partition)."""
 
     points: dict[tuple[int, int], float]
+    # Opt-in (None = off): a request above the largest measured free size is "plateau_extrapolated" instead of out of domain when the
+    # surface is flat there: at every measured partition count bracketing the request, the bandwidth at the largest free size is within
+    # this relative tolerance of the one at the next smaller size. The clamped lookup value is used unchanged.
+    plateau_tolerance: float | None = None
 
     @dataclass(frozen=True)
     class Lookup:
@@ -220,15 +224,35 @@ class DmaCalibrationSurface:
             math.log2(partitions) - target_p,
             math.log2(free_bytes) - target_f,
         )
+        match = "interpolated" if requested_distance == 0 else "ood_clamped"
+        if match == "ood_clamped" and self.plateau_tolerance is not None and clamped_p == partitions and free_bytes > clamped_f:
+            if self._flat_at_top(partitions):
+                match = "plateau_extrapolated"
         return self.Lookup(
             weighted / weight_sum,
-            "interpolated" if requested_distance == 0 else "ood_clamped",
+            match,
             partitions,
             free_bytes,
             clamped_p,
             clamped_f,
             requested_distance,
         )
+
+    def _flat_at_top(self, partitions: int) -> bool:
+        """True when the bandwidth is flat over the two largest free sizes at the measured partition counts around ``partitions``."""
+        measured = sorted({p for p, _ in self.points})
+        lower = [p for p in measured if p <= partitions]
+        upper = [p for p in measured if p >= partitions]
+        if not lower or not upper:
+            return False
+        for p in {lower[-1], upper[0]}:
+            sizes = sorted(f for q, f in self.points if q == p)
+            if len(sizes) < 2:
+                return False
+            top, prev = self.points[(p, sizes[-1])], self.points[(p, sizes[-2])]
+            if not prev > 0 or abs(top / prev - 1.0) > self.plateau_tolerance:
+                return False
+        return True
 
     def bandwidth_gbps(self, partitions: int, free_bytes: int) -> float:
         """Backward-compatible numeric lookup."""
@@ -3318,7 +3342,7 @@ def simulate(
             dma_surface_matches[str(lookup["match"])] += 1
             if str(lookup["match"]) == "ood_clamped":
                 dma_ood_geometries[(str(event.get("mem_src", "")).lower() + "->" + str(event.get("mem_dst", "")).lower(),
-                                    int(event.get("partition_count") or 0), int(event.get("free_bytes_per_partition") or 0))] += 1
+                                    int(event.get("partition_count") or 0), int(event.get("free_bytes_per_partition") or 0), int(lookup.get("lookup_free_bytes") or 0))] += 1
             dma_surface_max_log_distance = max(
                 dma_surface_max_log_distance,
                 float(lookup.get("log_distance") or 0.0),
@@ -3662,9 +3686,12 @@ def simulate(
                 dma_surface_matches.get("ood_clamped", 0)
             ),
             "dma_surface_ood_geometries": [
-                {"direction": k[0], "partitions": k[1], "free_bytes_per_partition": k[2], "count": v}
+                {"direction": k[0], "partitions": k[1], "free_bytes_per_partition": k[2], "lookup_free_bytes": k[3], "count": v}
                 for k, v in dma_ood_geometries.most_common(12)
             ],
+            "dma_surface_plateau_count": float(
+                dma_surface_matches.get("plateau_extrapolated", 0)
+            ),
             "dma_surface_interpolated_count": float(
                 dma_surface_matches.get("interpolated", 0)
             ),
