@@ -16,7 +16,12 @@ def test_slice_of_partition_major_tile_is_one_run_per_partition():
     runs = array_byte_runs(view, int(view.ctypes.data) - int(root.ctypes.data))
     assert runs == tuple((p * 512 + 192, p * 512 + 256) for p in range(4))
     assert array_byte_runs(root, 0) == ((0, root.nbytes),)
-    assert array_byte_runs(root[:, :, ::-1], 0) is None             # negative stride: bounding interval kept
+    mirrored = root[:, :, ::-1]
+    assert array_byte_runs(mirrored, int(mirrored.ctypes.data) - int(root.ctypes.data)) == ((0, root.nbytes),)   # negative stride: same bytes
+    split = root[:, ::-1, 2:4]
+    got = array_byte_runs(split, int(split.ctypes.data) - int(root.ctypes.data))
+    assert got == tuple((p * 512 + r * 64 + 8, p * 512 + r * 64 + 16) for p in range(4) for r in range(8))
+    assert array_byte_runs(np.zeros((1024, 4), np.float32)[:, :2], 0) is not None and len(array_byte_runs(np.zeros((1024, 4), np.float32)[:, :2], 0)) == 1024
     assert array_byte_runs(np.zeros((1024, 4), np.float32)[:, :2], 0, max_runs=16) is None
 
 

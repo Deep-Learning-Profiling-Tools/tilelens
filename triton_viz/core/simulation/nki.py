@@ -61,19 +61,26 @@ def ds(start: int, size: int) -> slice:
 
 
 
-def array_byte_runs(a: np.ndarray, origin: int, max_runs: int = 512):
+def array_byte_runs(a: np.ndarray, origin: int, max_runs: int = 4096):
     """Exact merged half-open byte runs of view ``a`` that starts ``origin`` bytes into its root.
 
     A bounding interval treats a strided slice such as ``t[:, j, :]`` of a partition-major tile as
-    covering every other slice; its exact footprint is one run per partition. Returns None when the
-    view has more than ``max_runs`` runs or a negative stride (callers keep the bounding interval).
+    covering every other slice; its exact footprint is one run per partition. A negative stride covers
+    the same bytes as the mirrored positive stride, so the view is normalized to its lowest address.
+    Returns None when the view has more than ``max_runs`` runs (callers keep the bounding interval).
     """
     if not a.size:
         return ()
     item = int(a.dtype.itemsize)
-    dims = [(int(n), int(st)) for n, st in zip(a.shape, a.strides) if int(n) > 1]
-    if any(st < 0 for _, st in dims):
-        return None
+    dims = []
+    for n, st in zip(a.shape, a.strides):
+        n, st = int(n), int(st)
+        if n > 1 and st != 0:
+            if st < 0:
+                origin += (n - 1) * st
+                st = -st
+            dims.append((n, st))
+    dims.sort(key=lambda d: -d[1])  # outermost (largest stride) first; a repeated (zero-stride) axis adds no bytes
     run = item
     while dims and dims[-1][1] == run:
         run *= dims[-1][0]
@@ -180,7 +187,7 @@ class NDArray:
             high += max(0, extent)
         return (low, high + int(self.data.dtype.itemsize))
 
-    def byte_runs(self, max_runs: int = 512):
+    def byte_runs(self, max_runs: int = 4096):
         """Exact merged byte runs of this view relative to its root allocation (see ``array_byte_runs``)."""
         if self.data is None or not self.data.size:
             return ()
