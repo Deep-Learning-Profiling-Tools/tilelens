@@ -27,6 +27,13 @@ class ISAContractError(ValueError):
         elif finding["kind"] == "activation_copy_tensor_bias":
             message = ("activation with op=copy accepts only an immediate (Python number) bias; "
                        f"a tensor bias of shape {finding['bias_shape']} was passed (compiler rule NCC_IBVF043)")
+        elif finding["kind"] == "partition_start_alignment":
+            message = (f"{finding['operation']} {finding['operand']} accesses {finding['partition_extent']} partitions "
+                       f"starting at partition {finding['partition_start']}; the start must be a multiple of "
+                       f"{finding['required_multiple']}")
+        elif finding["kind"] == "tensor_tensor_partition_start_mismatch":
+            message = (f"tensor_tensor inputs start at different partitions "
+                       f"({finding['data1_start']} vs {finding['data2_start']})")
         else:
             message = (
                 f"{finding['operation']} {finding['operand']} partition axis "
@@ -92,6 +99,35 @@ def partition_preserving_view(array, keys, partition_axis):
         value = np.expand_dims(value, -1)
     return value, axis
 
+def partition_start_rule_enabled() -> bool:
+    import os
+
+    return os.environ.get("NKI_ISA_PARTITION_START_RULE") == "1"
+
+
+def _partition_start(tile):
+    """First partition of an on-chip view inside its root allocation, or None when it cannot be derived."""
+    root = tile
+    while getattr(root, "_parent", None) is not None:
+        root = root._parent
+    data, base = getattr(tile, "data", None), getattr(root, "data", None)
+    if data is None or base is None or not base.size or not data.size:
+        return None
+    axis = root.partition_axis if getattr(root, "partition_axis", None) is not None else 0
+    if axis >= base.ndim:
+        return None
+    stride = int(base.strides[axis])
+    row = int(base.dtype.itemsize)
+    for extent in base.shape[axis + 1:]:
+        row *= int(extent)
+    if stride != row or any(int(s) < 0 for s in data.strides):
+        return None  # not a plain partition-major allocation, or a reversed view
+    offset = int(data.ctypes.data) - int(base.ctypes.data)
+    if offset < 0 or offset >= base.nbytes:
+        return None
+    return (offset // stride) % int(base.shape[axis])
+
+
 def checked_operation(operation: str, function):
     """Check actual on-chip operands, including the explicit partition-axis marker."""
     signature = inspect.signature(function)
@@ -132,6 +168,44 @@ def checked_operation(operation: str, function):
                             ),
                         }
                     )
+            if partition_start_rule_enabled() and operation != "dma_copy":
+                # Development rule (found on the stencil drafts of the new-operator study, not yet
+                # validated against every compiled source; enabled by NKI_ISA_PARTITION_START_RULE=1).
+                # The compiler rejected on-chip accesses of (count, start) = (127, 1), (63, 1), (16, 16),
+                # (1, 127) with "Invalid access of N partitions starting at partition S", and
+                # tensor_tensor operands whose views start at different partitions. The rejected instructions
+                # were TensorTensor, TensorCopy and Memset; a DMA endpoint of 127 partitions starting at
+                # partition 1 compiled and ran, so DMA transfers are exempt.
+                starts = {}
+                for name, tile in operands.items():
+                    if not isinstance(tile, NDArray) or tile.buffer not in ("sbuf", "psum") or not tile.shape:
+                        continue
+                    start = _partition_start(tile)
+                    if start is None:
+                        continue
+                    axis = tile.partition_axis if tile.partition_axis is not None else 0
+                    extent = tile.shape[axis]
+                    starts[name] = start
+                    quantum = 128 if extent > 64 else 64 if extent > 32 else 32
+                    if start % quantum:
+                        raise ISAContractError({
+                            "kind": "partition_start_alignment", "operation": operation, "operand": name,
+                            "partition_start": start, "partition_extent": extent, "required_multiple": quantum,
+                            "confidence": "development_rule_from_compiler_rejections",
+                            "guidance": "An on-chip operand of up to 32 partitions must start at partition 0, 32, 64 "
+                                        "or 96, one of up to 64 partitions at 0 or 64, a larger one at 0. Shift rows "
+                                        "with separate DMA loads into tiles that start at partition 0 instead of "
+                                        "slicing the partition axis at an offset.",
+                        })
+                if operation == "tensor_tensor" and "data1" in starts and "data2" in starts \
+                        and starts["data1"] != starts["data2"]:
+                    raise ISAContractError({
+                        "kind": "tensor_tensor_partition_start_mismatch", "operation": operation,
+                        "data1_start": starts["data1"], "data2_start": starts["data2"],
+                        "confidence": "development_rule_from_compiler_rejections",
+                        "guidance": "Both tensor_tensor inputs must start at the same partition. Load the shifted "
+                                    "rows into their own tile so that both operands start at partition 0.",
+                    })
             if operation == "activation":
                 # neuronx-cc rejects this instruction (NCC_IBVF043: "Activation function with type Copy only
                 # supports immediate bias"): observed on every such draft that reached the compiler.
