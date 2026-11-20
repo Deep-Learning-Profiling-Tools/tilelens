@@ -91,3 +91,21 @@ def test_real_trace_checks_unmarked_ndarray_and_preserves_legal_free_extent():
     with pytest.raises(ISAContractError):
         run((256, 4), True)
     run((128, 1024), True)
+
+
+def test_copy_activation_rejects_tensor_bias_only():
+    def op(dst, op, data, bias=None, scale=1.0):
+        return dst
+    checked = checked_operation("activation", op)
+    copy, exp = b2.SubOp(np.copy, False, False, name="copy"), b2.SubOp(np.exp, False, False, name="exp")
+    dst, data, vector = tile((128, 64)), tile((128, 64)), tile((128, 1))
+    with partition_contract_checks():
+        assert checked(dst, copy, data, bias=0.5) is dst                 # immediate bias
+        assert checked(dst, copy, data, scale=vector) is dst             # tensor scale, no bias
+        assert checked(dst, exp, data, bias=vector) is dst               # other activation ops accept a tensor bias
+        with pytest.raises(ISAContractError) as caught:
+            checked(dst, copy, data, bias=vector, scale=vector)
+        assert caught.value.finding["kind"] == "activation_copy_tensor_bias"
+        assert caught.value.finding["bias_shape"] == [128, 1]
+        assert "NCC_IBVF043" in str(caught.value)
+    assert checked(dst, copy, data, bias=vector) is dst                  # checks are opt-in

@@ -24,6 +24,9 @@ class ISAContractError(ValueError):
                 f"!= moving={finding['moving_extent']}; "
                 f"stationary shape={finding['stationary_shape']}, moving shape={finding['moving_shape']}"
             )
+        elif finding["kind"] == "activation_copy_tensor_bias":
+            message = ("activation with op=copy accepts only an immediate (Python number) bias; "
+                       f"a tensor bias of shape {finding['bias_shape']} was passed (compiler rule NCC_IBVF043)")
         else:
             message = (
                 f"{finding['operation']} {finding['operand']} partition axis "
@@ -129,6 +132,18 @@ def checked_operation(operation: str, function):
                             ),
                         }
                     )
+            if operation == "activation":
+                # neuronx-cc rejects this instruction (NCC_IBVF043: "Activation function with type Copy only
+                # supports immediate bias"): observed on every such draft that reached the compiler.
+                op, bias = operands.get("op"), operands.get("bias")
+                if getattr(op, "name", None) == "copy" and isinstance(bias, NDArray):
+                    raise ISAContractError({
+                        "kind": "activation_copy_tensor_bias", "operation": operation,
+                        "bias_shape": list(bias.shape), "confidence": "witnessed_compiler_rule",
+                        "guidance": "Add or subtract a per-partition tensor with nisa.tensor_tensor or "
+                                    "nisa.tensor_scalar, or use an activation op other than copy; a Python "
+                                    "number bias is accepted.",
+                    })
             if operation == "nc_matmul":
                 stationary, moving = operands.get("stationary"), operands.get("moving")
                 if isinstance(stationary, NDArray) and isinstance(moving, NDArray):
