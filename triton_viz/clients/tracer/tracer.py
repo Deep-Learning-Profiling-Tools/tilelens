@@ -163,6 +163,18 @@ class Tracer(Client):
             origin = int(data.ctypes.data) - int(root.ctypes.data)
             return (int(root.ctypes.data), array_byte_runs(data, origin))
 
+        def _lattice(value):
+            if hasattr(value, "byte_lattice"):
+                return value.byte_lattice()
+            data = getattr(value, "data", None)
+            if not isinstance(data, np.ndarray):
+                return None
+            from triton_viz.core.simulation.nki import array_byte_lattice
+            root = data
+            while isinstance(getattr(root, "base", None), np.ndarray):
+                root = root.base
+            return array_byte_lattice(data, int(data.ctypes.data) - int(root.ctypes.data))
+
         def _allocation(value):
             if not hasattr(value, "data_ptr") or not hasattr(value, "shape"):
                 return None
@@ -198,6 +210,11 @@ class Tracer(Client):
             _mark_explicit_address(rec, (*inputs, *outputs))
             rec.input_runs = tuple(_runs(value) for value in inputs)
             rec.output_runs = tuple(_runs(value) for value in outputs)
+            # A view with more runs than the exact-run limit keeps a compact lattice footprint instead.
+            rec.input_lattices = tuple(_lattice(value) if run is not None and run[1] is None else None
+                                       for value, run in zip(inputs, rec.input_runs))
+            rec.output_lattices = tuple(_lattice(value) if run is not None and run[1] is None else None
+                                        for value, run in zip(outputs, rec.output_runs))
             if self.allocation_metadata:
                 rec.input_allocations = tuple(_allocation(value) for value in inputs)
                 rec.output_allocations = tuple(_allocation(value) for value in outputs)

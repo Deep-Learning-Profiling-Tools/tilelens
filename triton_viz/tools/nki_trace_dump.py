@@ -177,6 +177,45 @@ def _byte_ranges(
     ]
 
 
+def _byte_lattice(offsets: Any, nbytes: int) -> dict | None:
+    """Compact exact footprint of an affine offset tile that has too many segments for ``_byte_ranges``.
+
+    The per-element byte offsets of a strided view are affine in the element indices. When they are,
+    return the lattice of ``affine_byte_lattice``; otherwise (gathers, irregular tiles) None.
+    """
+    from triton_viz.core.simulation.nki import affine_byte_lattice
+
+    array = np.asarray(offsets)
+    if array.size < 2:
+        return None
+    array = array.astype(np.int64, copy=False)
+    item = max(1, int(nbytes // array.size))
+    origin = int(array.reshape(-1)[0])
+    expected = np.full(array.shape, origin, dtype=np.int64)
+    dims = []
+    for axis, count in enumerate(array.shape):
+        if count < 2:
+            continue
+        index = [0] * array.ndim
+        index[axis] = 1
+        stride = int(array[tuple(index)]) - origin
+        shape = [1] * array.ndim
+        shape[axis] = count
+        expected = expected + np.arange(count, dtype=np.int64).reshape(shape) * stride
+        dims.append((count, stride))
+    if not np.array_equal(expected, array):
+        return None
+    lattice = affine_byte_lattice(origin, item, dims)
+    if lattice is None:
+        return None
+    count = 1
+    for n, _stride in lattice["dims"]:
+        count *= n
+    if count * lattice["run"] != array.size * item:
+        return None
+    return lattice
+
+
 def _byte_span(
     offsets: Any,
     nbytes: int,
@@ -500,6 +539,12 @@ def record_to_event(
             "dst_ranges": _byte_ranges(record.dst_offsets, dst_bytes),
             **_dma_geometry(shape, int(record.bytes), partition_axis),
         }
+        for side, side_offsets, side_bytes in (("src", record.src_offsets, src_bytes),
+                                               ("dst", record.dst_offsets, dst_bytes)):
+            if not event[side + "_ranges"] and np.asarray(side_offsets).size:
+                lattice = _byte_lattice(side_offsets, side_bytes)
+                if lattice is not None:
+                    event[side + "_lattice"] = lattice
         if src_bytes != dst_bytes:
             event.update(src_bytes=src_bytes, dst_bytes=dst_bytes)
         # Access geometry on the HBM side of the transfer. The legacy Load/
@@ -822,11 +867,21 @@ def records_to_events(records: Iterable[Any]) -> list[dict[str, Any]]:
             grid_idx = tuple(record.idx)
         event = record_to_event(record, sequence, grid_idx)
         if getattr(record, "input_runs", None) is not None:
-            def _lists(runs):
-                return [None if r is None or r[1] is None else {"storage": r[0], "runs": [list(x) for x in r[1]]}
-                        for r in runs]
-            event["input_range_lists"] = _lists(record.input_runs)
-            event["output_range_lists"] = _lists(record.output_runs)
+            def _lists(runs, lattices):
+                lattices = lattices or (None,) * len(runs)
+                out = []
+                for r, lattice in zip(runs, lattices):
+                    if r is None:
+                        out.append(None)
+                    elif r[1] is not None:
+                        out.append({"storage": r[0], "runs": [list(x) for x in r[1]]})
+                    elif lattice is not None:
+                        out.append({"storage": r[0], "lattice": lattice})
+                    else:
+                        out.append(None)
+                return out
+            event["input_range_lists"] = _lists(record.input_runs, getattr(record, "input_lattices", None))
+            event["output_range_lists"] = _lists(record.output_runs, getattr(record, "output_lattices", None))
             if isinstance(record, Dot) and record.accumulate is True:
                 # A read of the old accumulator has the same physical byte
                 # runs as the destination, even though it is not a matrix

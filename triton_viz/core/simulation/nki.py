@@ -101,6 +101,51 @@ def array_byte_runs(a: np.ndarray, origin: int, max_runs: int = 4096):
             runs.append([start, start + run])
     return tuple((lo, hi) for lo, hi in runs)
 
+def affine_byte_lattice(origin: int, item: int, dims) -> dict | None:
+    """Compact exact footprint of an affine view: ``origin`` + sum(i_k * stride_k), ``item`` bytes each.
+
+    ``dims`` are ``(count, stride_bytes)`` pairs in any order. The result is
+    ``{"origin", "run", "dims": [[count, stride], ...]}`` with strides positive, sorted outermost first,
+    the innermost contiguous axes folded into ``run`` and exactly nested axes merged (a ``(128, 8192)``
+    row axis over a ``(1024, 8)`` comb is one ``(131072, 8)`` comb). Every level must contain the span of
+    the levels below it (``span_below <= stride``), so runs never overlap; otherwise None.
+    """
+    norm = []
+    for n, st in dims:
+        n, st = int(n), int(st)
+        if n > 1 and st != 0:
+            if st < 0:
+                origin += (n - 1) * st
+                st = -st
+            norm.append([n, st])
+    norm.sort(key=lambda d: -d[1])
+    run = int(item)
+    while norm and norm[-1][1] == run:
+        run *= norm[-1][0]
+        norm.pop()
+    merged: list[list[int]] = []
+    for n, st in reversed(norm):  # innermost first
+        if merged and st == merged[0][0] * merged[0][1]:
+            merged[0][0] *= n
+        else:
+            merged.insert(0, [n, st])
+    span = run
+    for n, st in reversed(merged):
+        if span > st:
+            return None
+        span = (n - 1) * st + span
+    if origin < 0:
+        return None
+    return {"origin": int(origin), "run": int(run), "dims": merged}
+
+
+def array_byte_lattice(a: np.ndarray, origin: int) -> dict | None:
+    """Lattice footprint of view ``a`` that starts ``origin`` bytes into its root (see ``affine_byte_lattice``)."""
+    if not a.size:
+        return None
+    return affine_byte_lattice(origin, int(a.dtype.itemsize), zip(a.shape, a.strides))
+
+
 class MGridResult:
     """Small compatibility object exposing ``.p`` and ``.x`` index arrays."""
 
@@ -192,6 +237,12 @@ class NDArray:
         if self.data is None or not self.data.size:
             return ()
         return array_byte_runs(self.data, int(self.data.ctypes.data) - self.storage_id(), max_runs)
+
+    def byte_lattice(self):
+        """Compact exact footprint for views with too many runs for ``byte_runs`` (see ``affine_byte_lattice``)."""
+        if self.data is None or not self.data.size:
+            return None
+        return array_byte_lattice(self.data, int(self.data.ctypes.data) - self.storage_id())
 
     def _view_or_copy(self, value, name):
         state = self._storage_state if np.shares_memory(value, self.data) else None
