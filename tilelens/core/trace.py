@@ -1,4 +1,5 @@
 import copy
+import inspect
 from collections.abc import Callable
 from typing import Any
 from ..utils.traceback_utils import CODE_KEYS, get_code_key
@@ -363,6 +364,16 @@ class GluonTrace(LaunchInterface, TraceInterface, KernelTraceSupport):
         return self.run(*args, warmup=True, **kwargs)
 
 
+def _nki_kernel_function(kernel):
+    """The Python function of an NKI kernel. `@nki.jit`, `@nki.baremetal`, and
+    `@nki.benchmark` return a kernel object that keeps the function as `.func` (legacy
+    NKI's wrapped with functools.wraps); the interpreter runs the function itself."""
+    func = getattr(kernel, "func", None)
+    if isinstance(kernel, types.FunctionType) or not callable(func):
+        return kernel
+    return inspect.unwrap(func)
+
+
 def trace_source(kernel):
     """
     Add the kernel code to be traceable within stack traces for clients
@@ -432,6 +443,9 @@ def trace(client: str | Client | None = None, frontend: str = "triton"):
             trace = kernel
             trace.add_client(client)
             return trace
+
+        if frontend in ("nki", "nki_beta2"):
+            kernel = _nki_kernel_function(kernel)
 
         trace_source(kernel)
 

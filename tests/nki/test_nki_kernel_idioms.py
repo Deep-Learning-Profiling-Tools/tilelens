@@ -138,3 +138,19 @@ def test_outputs_are_returned_when_a_client_stops_the_grid_early():
     assert isinstance(got, np.ndarray)
     # Only program (0, 0) ran; its tile holds the sum.
     np.testing.assert_allclose(got[:128, :256], a[:128, :256] + b[:128, :256])
+
+
+def exp_kernel(x):
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.exp(nl.load(x)))
+    return out
+
+
+@pytest.mark.parametrize(
+    "decorator", [nki.jit, nki.baremetal], ids=["jit", "baremetal"]
+)
+def test_decorated_kernels_are_traced(decorator):
+    # The samples decorate their kernels; TileLens runs the function the decorator wraps.
+    x = rng.standard_normal((128, 64)).astype(np.float32)
+    got = _tilelens(decorator(exp_kernel), (1,), x)
+    np.testing.assert_allclose(got, _reference(exp_kernel, (1,), x), rtol=1e-5)
