@@ -12,7 +12,9 @@ except (
     raise ModuleNotFoundError(
         "NeuronX dependencies are missing. Install tilelens[nki] to enable the NKI interpreter."
     ) from exc
+import functools
 import inspect
+import mmap
 import os
 import sys
 import textwrap
@@ -54,14 +56,23 @@ def _index_key(key):
 
 def _tile_keys(data, keys):
     """NKI treats a 1-D tile (a partition vector) as [P, 1]: `t[:, 0]` indexes it too
-    (`t[:, None]` still adds an axis)."""
-    if (
-        np.ndim(data) == 1
-        and len(keys) == 2
-        and isinstance(keys[1], (int, np.integer, slice))
-    ):
-        return keys[:1]
-    return keys
+    (`t[:, None]` still adds an axis). Any other index of that size-1 axis is out of bounds."""
+    if np.ndim(data) != 1 or len(keys) != 2:
+        return keys
+    key = keys[1]
+    if isinstance(key, slice):
+        bounds = slice(_int(key.start), _int(key.stop), _int(key.step))
+        if range(*bounds.indices(1)) == range(1):
+            return keys[:1]
+    elif isinstance(key, (int, np.integer)):
+        if key == 0:
+            return keys[:1]
+    else:
+        return keys
+    raise IndexError(
+        f"index {key!r} is out of bounds for axis 1 with size 1 "
+        "(NKI treats a 1-D tile as [P, 1])"
+    )
 
 
 def _axis(axis):
@@ -152,11 +163,33 @@ def _partition_axis(shape):
 
 
 # The physical SBUF of a NeuronCore, for tensors placed by address (ncc.sbuf.mod_alloc /
-# alloc): bytes per partition. SBUF is 192 KiB per partition on Trn1/Trn2; the model allows
-# more (pages that are not touched cost nothing), since NKI's own simulator does not check
-# the capacity either. PSUM tensors start from zero instead (see Builder.ndarray).
+# alloc): bytes per partition. NKI gives kernels 180224 bytes per partition on Trn1 and
+# 212984 on Trn2 (`nl.tile_size.total_available_sbuf_size`), but the model holds far more:
+# NKI traces the body of an `affine_range` loop once, where the interpreter runs it once per
+# iteration, so a kernel's own address arithmetic in a loop (`addr += ...`) places each
+# iteration's tensors further on (the allocated SD attention sample reaches 879232 bytes
+# with its test's shapes, more with longer sequences). NKI's own simulator does not check
+# the capacity either. Only touched pages cost memory (see _zeroed_memory). PSUM tensors
+# start from zero instead (see Builder.ndarray).
 _SBUF_BYTES = 16 * 1024 * 1024
 _PARTITIONS = 128
+
+
+def _zeroed_memory(nbytes):
+    """`nbytes` of zeroed, writable memory whose pages are allocated, and charged, only when
+    touched: on Linux a memfd mapping, which even strict overcommit accounting
+    (vm.overcommit_memory=2) charges page by page; elsewhere np.zeros."""
+    if hasattr(os, "memfd_create"):
+        try:
+            fd = os.memfd_create("tilelens-sbuf")
+            try:
+                os.ftruncate(fd, nbytes)
+                return np.frombuffer(mmap.mmap(fd, nbytes), dtype=np.uint8)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    return np.zeros(nbytes, dtype=np.uint8)
 
 
 def _linearize(index, tiles):
@@ -263,6 +296,15 @@ def _left_aligned(operand, shape):
     if value.ndim < len(shape):
         value = value.reshape(value.shape + (1,) * (len(shape) - value.ndim))
     return np.broadcast_to(value.astype(bool), shape)
+
+
+def _fit_tile(array, shape):
+    """`array` as a tile of `shape`: reshaped when it has as many elements (e.g. a [P, 1]
+    reduction stored into a 1-D slice), else broadcast, as NKI broadcasts stored values."""
+    array = np.asarray(array)
+    if array.shape != shape and array.size == int(np.prod(shape)):
+        array = array.reshape(shape)
+    return np.broadcast_to(array, shape)
 
 
 def _per_partition(value):
@@ -683,7 +725,8 @@ class Builder:
 
     def _physical_memory(self, kind):
         if kind not in self.memory:
-            self.memory[kind] = np.zeros((_PARTITIONS, _SBUF_BYTES), dtype=np.uint8)
+            memory = _zeroed_memory(_PARTITIONS * _SBUF_BYTES)
+            self.memory[kind] = memory.reshape(_PARTITIONS, _SBUF_BYTES)
         return self.memory[kind]
 
     def _placed_ndarray(self, shape, dtype, buffer, name, kwargs):
@@ -702,6 +745,16 @@ class Builder:
 
         def offset(index):
             partition, byte = _block_address(alloc, index, pdim, fdim_bytes)
+            if not (
+                0 <= partition <= _PARTITIONS - pdim
+                and 0 <= byte <= _SBUF_BYTES - fdim_bytes
+            ):  # (a tile past the end of a partition would run into the next one)
+                raise ValueError(
+                    f"tile {tuple(index)} of {name or 'a tensor'} placed at partition "
+                    f"{partition}, byte {byte} ({pdim} partitions of {fdim_bytes} bytes) "
+                    f"is outside the SBUF the interpreter models ({_PARTITIONS} "
+                    f"partitions of {_SBUF_BYTES} bytes)"
+                )
             return partition * row + byte
 
         origin = offset((0,) * len(blocks))
@@ -723,32 +776,31 @@ class Builder:
             step *= f
         view_shape = tuple(periods) + (pdim,) + tuple(free)
         strides = tuple(block_strides) + (row,) + tuple(free_strides)
-        last = origin + sum((n - 1) * st for n, st in zip(view_shape, strides) if n)
-        if origin < 0 or last + dtype.itemsize > memory.nbytes:
-            raise NotImplementedError(
-                "a direct allocation outside the on-chip memory the interpreter models"
-            )
         view = np.ndarray(
             view_shape, dtype=dtype, buffer=memory, offset=origin, strides=strides
         )
-        value = kwargs.pop("value", None)
-        if value is not None:
-            view[...] = (
-                value
-                if tuple(periods) == tuple(blocks)
-                else value[tuple(slice(0, n) for n in periods)]
-            )
+        # (no init value: `ndarray` rejects one for a tensor placed by address, as NKI does)
+        kwargs.pop("value", None)
         if tuple(periods) == tuple(blocks):
             return NDArray(buffer=buffer, name=name, value=view, **kwargs)
         return AddressedTiles(view, dims, periods, buffer=buffer, name=name, **kwargs)
 
     def ndarray(self, shape, dtype, *, buffer=None, name=None, **kwargs):
-        if getattr(buffer, "name", None) == "psum" and "value" not in kwargs:
-            # A PSUM tensor starts from zero, also when placed in a bank an earlier tensor
-            # used: its first `+=` of a matmul result is that result, as in NKI's simulator.
-            kwargs["value"] = np.zeros(_shape(shape), dtype=dtype)
+        placed = getattr(buffer, "allocation", None) is not None
+        if placed and kwargs.get("value") is not None:
+            # nl.zeros / nl.full / nl.ones of a tensor placed by address, which NKI rejects
+            raise ValueError(
+                "Creating SBUF/PSUM tensor with init value is not supported in allocated "
+                "kernels"
+            )
+        if getattr(buffer, "name", None) == "psum":
+            # A PSUM tensor starts from zero (or the value of nl.zeros / nl.full), also when
+            # placed in a bank an earlier tensor used: its first `+=` of a matmul result is
+            # that result, as in NKI's simulator.
+            if kwargs.get("value") is None:
+                kwargs["value"] = np.zeros(_shape(shape), dtype=dtype)
             buffer = nl.psum
-        elif getattr(buffer, "allocation", None) is not None:
+        elif placed:
             return self._placed_ndarray(shape, dtype, buffer, name, kwargs)
         shape = _shape(shape)
         if buffer == nl.shared_hbm:
@@ -861,13 +913,13 @@ class Builder:
         # NKI broadcasts the stored value and the mask to the tile shape
         numpy_keys = _expand_oob_slices(numpy_keys, ndarray.shape)
         tile_shape_ = tile_shape(ndarray, numpy_keys)
-        value_array = np.asarray(_value(value))
-        same_size = value_array.size == int(np.prod(tile_shape_))
-        if value_array.shape != tile_shape_ and same_size:
-            # e.g. a [P, 1] reduction stored into a 1-D slice
-            value_array = value_array.reshape(tile_shape_)
-        value_array = np.broadcast_to(value_array, tile_shape_).astype(ndarray.dtype)
+        value_array = _fit_tile(_value(value), tile_shape_).astype(ndarray.dtype)
         mask_value = tile_mask(ndarray, numpy_keys, mask_value)
+        if isinstance(value, SkippedLanes):
+            # lanes a skipping load did not read are not written (a DMA with oob_mode.skip
+            # whose source runs past its tensor), as when assigned into a tile
+            read = _fit_tile(value.valid, tile_shape_)
+            mask_value = read if mask_value is None else mask_value & read
         if skip:  # out-of-bounds lanes are not written (oob_mode.skip)
             valid = in_bounds_lanes(ndarray, numpy_keys)
             mask_value = valid if mask_value is None else mask_value & valid
@@ -1289,7 +1341,12 @@ class Builder:
         value = self.load(src, src_keys, mask=mask, oob_mode=oob_mode)
         if dst_rmw_op is not None:
             current = self.load(dst, dst_keys, mask=mask, oob_mode=oob_mode)
-            value = NDArray(value=_ufunc(dst_rmw_op)(current.data, value.data))
+            combined = _ufunc(dst_rmw_op)(current.data, value.data)
+            value = (  # source lanes a skipping load did not read stay unwritten
+                SkippedLanes(combined, value.valid)
+                if isinstance(value, SkippedLanes)
+                else NDArray(value=combined)
+            )
         self.store(dst, dst_keys, value, mask=mask, oob_mode=oob_mode)
 
     def scalar_tensor_tensor(
@@ -1483,11 +1540,24 @@ class Builder:
     ):
         # dst = where(predicate, on_true, on_false); with a reduce command, the per-partition
         # max of the result also goes through the accumulator registers into `reduce_res`.
+        # As in NKI, the reduction is a max, and on_false a scalar or one value per partition.
+        if reduce_op is not None and _ufunc(reduce_op) is not np.maximum:
+            op_name = getattr(reduce_op, "__name__", reduce_op)
+            raise ValueError(
+                f"select_reduce does not support reduce_op={op_name} (NKI supports only max)"
+            )
         true_value = _per_partition(_value(on_true))
         pred = _per_partition(_bool_tile(_value(predicate), np.shape(_value(on_true))))
         if reverse_pred:
             pred = ~pred
-        false_value = _partition_aligned(_value(on_false), 2)
+        false_value = _value(on_false)
+        if np.ndim(false_value):  # [P], [P, 1], [P, 1, 1], ...: a [P, 1] vector
+            false_value = _per_partition(false_value)
+            if false_value.shape[1] != 1:
+                raise ValueError(
+                    "select_reduce: on_false's free dimension should be 1 (a vector), "
+                    f"got {false_value.shape[1]}"
+                )
         result = np.where(pred, true_value, false_value)
         _write_into(dst, _cast(result, dtype if dtype is not None else dst.data.dtype))
         command = getattr(reduce_cmd, "name", "idle")
@@ -1719,35 +1789,77 @@ def _compile_rewritten(fn, namespace):
     return new_fn
 
 
-def _rewritten_namespace(module_globals, namespaces):
+class _Rewrites:
+    """The rewrites made for one traced kernel: per module (by id of its globals), the copy
+    of its globals in which its kernels call rewrites; per NKI kernel function, its rewrite."""
+
+    def __init__(self):
+        self.namespaces: dict = {}
+        self.kernels: dict = {}
+
+
+class _KernelRewrite:
+    """An NKI kernel's rewrite, compiled when it is first called. The NKI kernels of every
+    user module are swapped for these during a launch (plain helpers call kernels through
+    their module's globals), and most are never called: they are not compiled, and one that
+    cannot be (its source is gone) fails only a launch that calls it."""
+
+    def __init__(self, func, namespace):
+        self.func = func
+        self.namespace = namespace
+        self._compiled = None
+
+    def compiled(self):
+        if self._compiled is None:
+            try:
+                self._compiled = _compile_rewritten(self.func, self.namespace)
+            except Exception as exc:
+                exc.add_note(
+                    f"TileLens could not rewrite the NKI kernel "
+                    f"{self.func.__module__}.{self.func.__qualname__} to interpret it"
+                )
+                raise
+        return self._compiled
+
+    def __call__(self, *args, **kwargs):
+        return self.compiled()(*args, **kwargs)
+
+
+def _kernel_rewrite(func, rewrites):
+    """The rewrite of the NKI kernel function `func`, in the rewritten namespace of its
+    module: one per function, which every namespace that names the kernel shares."""
+    if func not in rewrites.kernels:
+        namespace = _rewritten_namespace(func.__globals__, rewrites)
+        # (setdefault: rewriting the namespace made it already if `func` is a global there)
+        rewrites.kernels.setdefault(func, _KernelRewrite(func, namespace))
+    return rewrites.kernels[func]
+
+
+def _rewritten_namespace(module_globals, rewrites):
     """A copy of a module's globals in which its NKI kernels (`@nki.jit` functions, which
-    kernels call as helpers) are rewritten, and NKI kernels it imports from other modules
-    are their rewrites there. One namespace per module, so kernels that call each other
-    find the rewrites. `namespaces` maps id(module globals) to the namespaces made so far."""
+    kernels call as helpers), its own and those it imports from other modules, are their
+    rewrites. One namespace per module, so kernels that call each other find the rewrites."""
     from ..trace import nki_kernel_function
 
     key = id(module_globals)
-    if key in namespaces:
-        return namespaces[key]
-    namespace = namespaces[key] = module_globals.copy()
+    if key in rewrites.namespaces:
+        return rewrites.namespaces[key]
+    namespace = rewrites.namespaces[key] = module_globals.copy()
     for name, value in module_globals.items():
         func = nki_kernel_function(value)
-        if func is None:
-            continue
-        if func.__globals__ is module_globals:
-            namespace[name] = _compile_rewritten(func, namespace)
-        else:
-            other = _rewritten_namespace(func.__globals__, namespaces)
-            namespace[name] = other.get(func.__name__, value)
+        if func is not None:
+            namespace[name] = _kernel_rewrite(func, rewrites)
     return namespace
 
 
-def _rewrite_function(fn, namespaces):
+def _rewrite_function(fn, rewrites):
     """`fn` rewritten by the NKI frontend AST transformer, in the rewritten namespace of its
-    module, so the NKI kernels it calls by name are rewritten too."""
-    return _compile_rewritten(fn, _rewritten_namespace(fn.__globals__, namespaces))
+    module, so the NKI kernels it calls by name are rewritten too. A kernel that is also a
+    global of its module is compiled once, as the function its callers there call."""
+    return _kernel_rewrite(fn, rewrites).compiled()
 
 
+@functools.cache
 def _library_paths():
     import sysconfig
 
@@ -1757,21 +1869,21 @@ def _library_paths():
 
 
 _LIBRARY_PATHS = ("site-packages", "dist-packages")
-_module_scans: dict = {}  # what -> (len(sys.modules), [module globals]), rescanned on growth
+_module_scans: dict = {}  # what -> (loaded modules, [module globals])
 
 
 def _modules_with(what, has):
     """Globals of the loaded modules for which `has(module, globals)` holds, cached until
-    more modules are loaded (scanning thousands of modules on every launch costs ms)."""
-    count = len(sys.modules)
+    the loaded modules change (scanning thousands of modules on every launch costs ms)."""
+    loaded = (tuple(sys.modules), tuple(map(id, sys.modules.values())))
     cached = _module_scans.get(what)
-    if cached is None or cached[0] != count:
+    if cached is None or cached[0] != loaded:
         found = []
         for module in list(sys.modules.values()):
             globals_ = getattr(module, "__dict__", None)
             if isinstance(globals_, dict) and has(module, globals_):
                 found.append(globals_)
-        cached = _module_scans[what] = (count, found)
+        cached = _module_scans[what] = (loaded, found)
     return cached[1]
 
 
@@ -1786,9 +1898,10 @@ def _user_module(module, globals_):
     )
 
 
-def _swap_in_rewritten_kernels(namespaces):
+def _swap_in_rewritten_kernels(rewrites):
     """Replace, in user modules, the NKI kernel objects that plain helper functions call
-    through their module's globals with their rewrites; return what to restore."""
+    through their module's globals with their rewrites (compiled when called); return what
+    to restore."""
     from ..trace import nki_kernel_function
 
     swapped = []
@@ -1798,7 +1911,7 @@ def _swap_in_rewritten_kernels(namespaces):
         ]
         if not names:
             continue
-        rewritten = _rewritten_namespace(globals_, namespaces)
+        rewritten = _rewritten_namespace(globals_, rewrites)
         for name in names:
             if rewritten.get(name) is not globals_[name]:
                 swapped.append((globals_, name, globals_[name]))
@@ -1868,9 +1981,9 @@ class NKIInterpretedFunction:
             from ..trace import nki_kernel_function
 
             fn = nki_kernel_function(self.fn) or self.fn
-            self._namespaces = {}
+            self._rewrites = _Rewrites()
             if hasattr(fn, "__code__"):
-                self.fn = _rewrite_function(fn, self._namespaces)
+                self.fn = _rewrite_function(fn, self._rewrites)
             self._rewritten = True
 
         # convert args to NDArray if they are not already, also those passed by keyword
@@ -1894,7 +2007,7 @@ class NKIInterpretedFunction:
 
         # Plain helper functions call NKI kernels through their own module's globals: run
         # with the rewrites in place there, and restore the kernels afterwards.
-        swapped = _swap_in_rewritten_kernels(getattr(self, "_namespaces", {}))
+        swapped = _swap_in_rewritten_kernels(self._rewrites)
         try:
             return self._run_grid(grid_dims, args, kwargs, client_manager)
         finally:

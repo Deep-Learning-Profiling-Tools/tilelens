@@ -768,3 +768,14 @@ def test_masked_store_values_shape_mismatch():
     with pytest.raises(IndexError):
         masked_store(arr_copy, (slice(0, 3),), values, mask=mask)
     print("Success: Correctly raised IndexError\n")
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_masked_store_single_element(keep):
+    """Integer keys select one element: the store writes it in place (a 0-d view, not a
+    numpy scalar), or leaves it when the mask is off."""
+    arr = np.zeros((3, 4), dtype=np.float32)
+    masked_store(arr, (1, 2), np.array(5.0, np.float32), mask=np.array(keep))
+    expected = np.zeros((3, 4), dtype=np.float32)
+    expected[1, 2] = 5.0 if keep else 0.0
+    np.testing.assert_array_equal(arr, expected)

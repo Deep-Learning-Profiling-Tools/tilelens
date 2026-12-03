@@ -257,9 +257,10 @@ def masked_store(
     if all(
         k is None or isinstance(k, (int, np.integer, slice)) for k in keys
     ) and not _has_negative_index(keys):
-        # fast path: basic indexing within bounds gives a view to store into
+        # fast path: basic indexing within bounds gives a view to store into (the
+        # Ellipsis keeps it a view when every key is an int: a 0-d array, not a scalar)
         try:
-            target = ndarray[keys]
+            target = ndarray[keys + (Ellipsis,)]
         except IndexError:
             target = None
         if target is not None and target.shape == mask.shape:

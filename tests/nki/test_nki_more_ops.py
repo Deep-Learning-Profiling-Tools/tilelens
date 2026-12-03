@@ -558,3 +558,231 @@ def test_scalar_index_tiles_keep_slices_as_views():
     assert tile_shape(np.zeros((4, 3)), (7, slice(None))) == (
         3,
     )  # out-of-bounds int key
+
+
+def dma_skip_kernel(x, idx):
+    # nisa.dma_copy with oob_mode.skip from rows loaded at run time, two of them past the
+    # tensor: those lanes are not moved, so the tile keeps its values there
+    out = nl.ndarray((idx.shape[0], x.shape[1]), dtype=x.dtype, buffer=nl.shared_hbm)
+    t = nl.full((idx.shape[0], x.shape[1]), -1.0, dtype=x.dtype)
+    i = nl.load(idx)
+    j = nl.arange(x.shape[1])[None, :]
+    nisa.dma_copy(dst=t, src=x[i, j], oob_mode=oob_mode.skip)
+    nl.store(out, value=t)
+    return out
+
+
+def test_a_skipping_dma_copy_does_not_write_the_lanes_it_skips():
+    from tilelens.core.simulation.nki import NDArray, nki_builder
+
+    x = rng.standard_normal((2, 4)).astype(np.float32)
+    idx = np.arange(4, dtype=np.int32).reshape(4, 1)
+    tilelens.clear()
+    got = tilelens.trace(client=Tracer(), frontend="nki")(dma_skip_kernel)[(1,)](x, idx)
+    want = nki.simulate_kernel(nki.jit(dma_skip_kernel)[(1,)], x, idx)
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(got[2:], -1.0)
+    # also through a read-modify-write (called directly: NKI's tracer rejects dst_rmw_op
+    # with an indirect source)
+    dst = NDArray(value=np.full((4, 4), -1.0, dtype=np.float32))
+    nki_builder.dma_copy(
+        dst=dst,
+        src=NDArray(value=x, buffer=nl.hbm),
+        src_keys=(np.arange(4)[:, None], np.arange(4)[None, :]),
+        dst_rmw_op=np.add,
+        oob_mode=oob_mode.skip,
+    )
+    np.testing.assert_array_equal(dst.data[:2], x - 1.0)
+    np.testing.assert_array_equal(dst.data[2:], -1.0)
+
+
+def psum_zeros_kernel(a, b):
+    out = nl.ndarray((128, b.shape[1]), dtype=nl.float32, buffer=nl.shared_hbm)
+    p = nl.zeros(
+        (128, b.shape[1]), dtype=nl.float32, buffer=ncc.psum.mod_alloc(base_bank=0)
+    )
+    p[...] += nisa.nc_matmul(nl.load(a), nl.load(b))
+    nl.store(out, value=nl.copy(p))
+    return out
+
+
+def test_tensors_placed_by_address_take_no_init_value():
+    # NKI rejects nl.zeros / nl.full of a tensor placed by address (SBUF or PSUM); so does
+    # the interpreter, rather than placing a PSUM tensor in the modeled SBUF
+    from tilelens.core.simulation.nki import nki_builder
+
+    a = rng.standard_normal((128, 128)).astype(np.float32)
+    b = rng.standard_normal((128, 512)).astype(np.float32)
+    message = "init value is not supported in allocated kernels"
+    with pytest.raises(Exception, match=message):
+        nki.simulate_kernel(nki.jit(psum_zeros_kernel)[(1,)], a, b)
+    tilelens.clear()
+    with pytest.raises(ValueError, match=message):
+        tilelens.trace(client=Tracer(), frontend="nki")(psum_zeros_kernel)[(1,)](a, b)
+    with pytest.raises(ValueError, match=message):
+        nki_builder.full(
+            (128, 8), 1.0, np.float32, buffer=ncc.sbuf.mod_alloc(base_addr=0)
+        )
+
+
+def test_direct_allocations_stay_inside_the_modeled_sbuf():
+    import mmap
+    import os
+
+    from tilelens.core.simulation.nki import _SBUF_BYTES, nki_builder
+
+    nki_builder.memory = {}
+    last = nki_builder.ndarray(
+        (128, 8), np.float32, buffer=ncc.sbuf.mod_alloc(base_addr=_SBUF_BYTES - 32)
+    )
+    assert last.data.shape == (128, 8)
+    with pytest.raises(ValueError, match="outside the SBUF"):  # would reach partition 1
+        nki_builder.ndarray(
+            (128, 8), np.float32, buffer=ncc.sbuf.mod_alloc(base_addr=_SBUF_BYTES - 16)
+        )
+    if hasattr(
+        os, "memfd_create"
+    ):  # pages charged only when touched, not 2 GiB up front
+        owner = nki_builder.memory["sbuf"]
+        while isinstance(owner, np.ndarray):
+            owner = owner.base
+        assert isinstance(
+            getattr(owner, "obj", owner), mmap.mmap
+        )  # (a memoryview of it)
+
+
+def select_reduce_kernel(x, on_false, pred):
+    # nisa.select_reduce on a [P, A, B] tile with a [P, 1, 1] on_false
+    sel = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    maxes = nl.ndarray((x.shape[0], 1), dtype=nl.float32, buffer=nl.shared_hbm)
+    dst = nl.ndarray(x.shape, dtype=x.dtype)
+    res = nl.ndarray((x.shape[0], 1), dtype=nl.float32)
+    nisa.select_reduce(
+        dst=dst,
+        predicate=nl.load(pred),
+        on_true=nl.load(x),
+        on_false=nl.load(on_false),
+        reduce_cmd=nisa.reduce_cmd.reset_reduce,
+        reduce_res=res,
+        reduce_op=np.max,
+    )
+    nl.store(sel, value=dst)
+    nl.store(maxes, value=res)
+    return sel, maxes
+
+
+def test_select_reduce_takes_its_operands_as_nki_does():
+    from tilelens.core.simulation.nki import NDArray, nki_builder
+
+    x = rng.standard_normal((128, 4, 8)).astype(np.float32)
+    on_false = rng.standard_normal((128, 1, 1)).astype(np.float32)
+    pred = (rng.random((128, 4, 8)) < 0.5).astype(np.uint8)
+    tilelens.clear()
+    got = tilelens.trace(client=Tracer(), frontend="nki")(select_reduce_kernel)[(1,)](
+        x, on_false, pred
+    )
+    want = nki.simulate_kernel(nki.jit(select_reduce_kernel)[(1,)], x, on_false, pred)
+    for g, w in zip(got, want):
+        np.testing.assert_allclose(g, w, rtol=1e-6)
+    # NKI rejects other reductions, and an on_false of more than one value per partition
+    t, p = NDArray(value=x), NDArray(value=pred)
+    dst = NDArray(value=np.zeros_like(x))
+    with pytest.raises(ValueError, match="reduce_op=add"):
+        nki_builder.select_reduce(
+            dst=dst,
+            predicate=p,
+            on_true=t,
+            on_false=0.0,
+            reduce_cmd=nisa.reduce_cmd.reset_reduce,
+            reduce_op=np.add,
+        )
+    with pytest.raises(ValueError, match="on_false's free dimension"):
+        nki_builder.select_reduce(dst=dst, predicate=p, on_true=t, on_false=t)
+
+
+def test_a_partition_vector_has_only_column_0():
+    # NKI treats a [P] tile as [P, 1]: other columns are out of bounds, not column 0
+    from tilelens.core.simulation.nki import NDArray
+
+    v = NDArray(value=np.arange(4, dtype=np.float32))
+    for key in (0, slice(None), slice(0, 1)):
+        np.testing.assert_array_equal(v[:, key].data, np.arange(4))
+    for key in (3, slice(1, 4)):
+        with pytest.raises(IndexError, match="out of bounds"):
+            v[:, key]
+        with pytest.raises(IndexError, match="out of bounds"):
+            v[:, key] = 1.0
+
+
+def test_a_kernel_compiles_once_when_also_called_by_name():
+    # A module-level kernel is both the launched function and the global its callers (and
+    # recursive calls) use: one rewrite, so clients see one version of it.
+    from tilelens.utils.traceback_utils import CODE_KEYS
+
+    x = rng.standard_normal((256, 32)).astype(np.float32)
+    before = set(CODE_KEYS)
+    tilelens.clear()
+    tilelens.trace(client=Tracer(), frontend="nki")(kernel_with_helper)[(1,)](x)
+    rewrites = [key for key in CODE_KEYS - before if key[0] != __file__]
+    assert sorted(name for _, name in rewrites) == [
+        "_scaled_rows",
+        "kernel_with_helper",
+    ]
+
+
+def test_a_kernel_that_cannot_be_rewritten_fails_only_a_launch_that_calls_it(
+    tmp_path, monkeypatch
+):
+    # A user module's NKI kernel whose source is gone (generated code, its source dropped
+    # from linecache after nki.jit read it): launching another kernel must not rewrite it.
+    import linecache
+    import sys
+    import types
+
+    source = (
+        "def generated_kernel(x):\n"
+        "    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)\n"
+        "    nl.store(out, value=nl.load(x))\n"
+        "    return out\n"
+    )
+    filename = str(tmp_path / "generated_kernels.py")  # (never written to disk)
+    module = types.ModuleType("generated_kernels")
+    module.__file__ = filename
+    module.nl = nl
+    monkeypatch.setitem(sys.modules, "generated_kernels", module)
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    exec(compile(source, filename, "exec"), module.__dict__)
+    module.generated = nki.jit(module.generated_kernel)
+    del linecache.cache[filename]
+
+    x = rng.standard_normal((128, 16)).astype(np.float32)
+    tilelens.clear()
+    got = tilelens.trace(client=Tracer(), frontend="nki")(rows_kernel)[(1,)](x)
+    np.testing.assert_array_equal(got, x)
+    with pytest.raises(OSError) as raised:
+        tilelens.trace(client=Tracer(), frontend="nki")(module.generated)[(1,)](x)
+    assert any(
+        "could not rewrite the NKI kernel generated_kernels.generated_kernel" in note
+        for note in getattr(raised.value, "__notes__", [])
+    )
+
+
+def test_module_scans_follow_a_module_replaced_at_the_same_count(monkeypatch):
+    import sys
+    import types
+
+    from tilelens.core.simulation.nki import _modules_with
+
+    def marked(module, globals_):
+        return globals_.get("_scan_marker", False)
+
+    monkeypatch.setitem(sys.modules, "scan_probe_a", types.ModuleType("scan_probe_a"))
+    assert _modules_with("scan-probe", marked) == []
+    monkeypatch.delitem(sys.modules, "scan_probe_a")
+    module = types.ModuleType("scan_probe_b")
+    module._scan_marker = True
+    monkeypatch.setitem(
+        sys.modules, "scan_probe_b", module
+    )  # as many modules as before
+    found = _modules_with("scan-probe", marked)
+    assert len(found) == 1 and found[0] is module.__dict__
