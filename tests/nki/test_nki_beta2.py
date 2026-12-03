@@ -366,6 +366,25 @@ def test_trace_no_grid_needed():
     assert any(isinstance(record, Dot) for record in launches[-1].records)
 
 
+def test_trace_kernel_decorated_with_nki_jit():
+    """A kernel decorated with `@nki.jit` is traced as its function."""
+    import nki
+
+    tilelens.clear()
+
+    @nki.jit
+    def kernel(src, out):
+        tile = nl.ndarray((128, 512), dtype=src.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(tile, src)
+        nisa.dma_copy(out, tile)
+
+    src = np.arange(128 * 512, dtype=np.float32).reshape(128, 512)
+    out = np.zeros((128, 512), dtype=np.float32)
+    tilelens.trace(client=Tracer(), frontend="nki_beta2")(kernel)(src, out)
+    np.testing.assert_array_equal(out, src)
+    assert any(isinstance(r, Transfer) for r in launches[-1].records)
+
+
 def test_language_helpers_and_ops(patched_scope):
     """Patched language helpers should run with expected semantics."""
     del patched_scope
