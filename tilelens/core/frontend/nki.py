@@ -19,7 +19,11 @@ from .base import AdapterResult, Frontend, _LangPatchScope, register_frontend
 HAS_NKI = False
 nki_builder = None
 try:
-    from tilelens.core.simulation.nki import NDArray, nki_builder  # type: ignore
+    from tilelens.core.simulation.nki import (  # type: ignore
+        NDArray,
+        nki_builder,
+        resolve_access,
+    )
 
     HAS_NKI = True
 except ModuleNotFoundError:
@@ -31,6 +35,21 @@ def _nki_dot_adapter(x: Any, y: Any, *_args: Any, **_kwargs: Any) -> AdapterResu
     if _kwargs.get("transpose_x", False):
         x = NDArray(value=x.data.T, name=x.name)
     return AdapterResult(x, y)
+
+
+def _nki_load_adapter(
+    src: Any, keys: Any = None, *, mask: Any = None, **_kwargs: Any
+) -> AdapterResult:
+    src, keys = resolve_access(src, keys)
+    return AdapterResult(src, mask, keys)
+
+
+def _nki_store_adapter(
+    dst: Any, value: Any, *, keys: Any = None, mask: Any = None, **_kwargs: Any
+) -> AdapterResult:
+    # the signature follows NKI's `store(dst, value, *, mask)`, plus the transformer's keys
+    dst, keys = resolve_access(dst, keys)
+    return AdapterResult(dst, mask, keys)
 
 
 def _nki_reduce_sum_adapter(
@@ -62,16 +81,8 @@ if HAS_NKI:
     NKI_ADAPTERS = {
         ProgramId: lambda axis, *_args, **_kwargs: AdapterResult(axis),
         Allocate: lambda *_args, **_kwargs: AdapterResult(),
-        Load: lambda src, keys, *, mask=None, **_kwargs: AdapterResult(
-            src,
-            mask,
-            keys,
-        ),
-        Store: lambda dst, keys, value, *, mask=None, **_kwargs: AdapterResult(
-            dst,
-            mask,
-            keys,
-        ),
+        Load: _nki_load_adapter,
+        Store: _nki_store_adapter,
         Dot: _nki_dot_adapter,
         ReduceSum: _nki_reduce_sum_adapter,
     }

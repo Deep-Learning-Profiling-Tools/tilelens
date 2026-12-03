@@ -67,6 +67,124 @@ def _get_valid_indices(
     return valid_mask
 
 
+def _slice_length(key: slice, size: int) -> int:
+    """Length of a slice key over a dimension of ``size``. A slice that runs past the
+    end keeps its declared length, as in ``masked_load``'s padded path and in NKI, where
+    ``a[0:128]`` is a 128-row tile even when ``a`` has fewer rows."""
+    step = 1 if key.step is None else int(key.step)
+    if key.stop is not None and int(key.stop) > size and step > 0:
+        start = 0 if key.start is None else int(key.start)
+        if start < 0:
+            start = max(0, size + start)
+        return len(range(start, int(key.stop), step))
+    return len(range(*key.indices(size)))
+
+
+def _is_sequence_key(key) -> bool:
+    """An integer-array key: an ndarray, or a list or tuple (``Builder`` turns list keys
+    into tuples), which numpy indexes like an array."""
+    return isinstance(key, (np.ndarray, list, tuple))
+
+
+def tile_shape(ndarray: np.ndarray, keys) -> tuple:
+    """Shape of the tile ``ndarray[keys]``, computed from the keys alone, so it does not
+    copy the tile and it also holds when some keys are out of bounds: slices keep their
+    declared length, and integer and integer-array keys follow numpy's indexing rules."""
+    if not isinstance(keys, tuple):
+        keys = (keys,)
+    if any(np.asarray(k).dtype == bool for k in keys if _is_sequence_key(k)):
+        return ndarray[keys].shape  # boolean keys: let numpy decide
+    # Expand an Ellipsis, and pad missing trailing keys, with full slices. The Ellipsis
+    # stays as a marker: it separates advanced keys even when it expands to nothing.
+    num_indexing = sum(k is not None and k is not Ellipsis for k in keys)
+    fill = (slice(None),) * (ndarray.ndim - num_indexing)
+    if any(k is Ellipsis for k in keys):
+        i = next(j for j, k in enumerate(keys) if k is Ellipsis)
+        keys = keys[:i] + (Ellipsis,) + fill + keys[i + 1 :]
+    else:
+        keys = keys + fill
+
+    # As in numpy: integers alongside array keys take part in advanced indexing. The
+    # advanced-index dimensions replace the first one when the advanced keys are
+    # adjacent, and come first otherwise.
+    has_array = any(_is_sequence_key(k) for k in keys)
+    shape: list[int] = []
+    advanced_shapes = []
+    advanced_at = 0
+    advanced_groups = 0
+    previous_advanced = False
+    dim = 0  # dimension of ndarray that the key indexes; None indexes none
+    for key in keys:
+        if key is None or key is Ellipsis:
+            if key is None:
+                shape.append(1)
+            previous_advanced = False
+            continue
+        size = ndarray.shape[dim]
+        dim += 1
+        if isinstance(key, slice):
+            shape.append(_slice_length(key, size))
+            previous_advanced = False
+        elif isinstance(key, (int, np.integer)) and not has_array:
+            previous_advanced = False  # an integer key drops the dimension
+        else:
+            advanced_shapes.append(np.shape(key))
+            if not previous_advanced:
+                advanced_groups += 1
+                advanced_at = len(shape)
+            previous_advanced = True
+    if advanced_shapes:
+        position = advanced_at if advanced_groups == 1 else 0
+        shape[position:position] = np.broadcast_shapes(*advanced_shapes)
+    return tuple(shape)
+
+
+def _nki_tile_shape(shape: tuple) -> tuple:
+    """NKI tiles have a partition axis and free axes: a 1-D tile [P] is a [P, 1] tile."""
+    return (shape[0], 1) if len(shape) == 1 else tuple(shape)
+
+
+def nki_broadcast_to(array, shape, what: str = "value") -> np.ndarray:
+    """``array`` broadcast to the tile ``shape`` as NKI broadcasts stored values and masks:
+    a 1-D tile [P] is [P, 1], an array of lower rank gets trailing size-1 free axes, and
+    the array may only broadcast to the tile, never be reshaped into it. So a [P, 1]
+    reduction fits a [P] tile, but a [4, 8] tile does not fit an [8, 4] one."""
+    array = np.asarray(array)
+    shape = tuple(shape)
+    if array.ndim == 0:
+        return np.broadcast_to(array, shape)
+    if len(shape) == 0:  # a single element, e.g. `out[0, 0]`
+        if array.size != 1:
+            raise ValueError(
+                f"{what} of shape {array.shape} does not fit a single element"
+            )
+        return array.reshape(())
+    array_tile, tile = _nki_tile_shape(array.shape), _nki_tile_shape(shape)
+    array_tile += (1,) * (len(tile) - len(array_tile))
+    try:
+        fits = (
+            len(array_tile) == len(tile)
+            and np.broadcast_shapes(array_tile, tile) == tile
+        )
+    except ValueError:
+        fits = False
+    if not fits:
+        raise ValueError(
+            f"{what} of shape {array.shape} does not broadcast to the tile shape {shape}"
+        )
+    return np.broadcast_to(array.reshape(array_tile), tile).reshape(shape)
+
+
+def tile_mask(ndarray: np.ndarray, keys, mask, shape=None) -> np.ndarray | None:
+    """``mask`` broadcast to the tile shape of ``ndarray[keys]`` (or to ``shape`` when the
+    caller already has it), as NKI broadcasts masks; None stays None."""
+    if mask is None:
+        return None
+    if shape is None:
+        shape = tile_shape(ndarray, keys)
+    return nki_broadcast_to(np.asarray(mask, dtype=bool), shape, what="mask")
+
+
 def masked_load(
     ndarray: np.ndarray, keys: tuple, mask: np.ndarray = None
 ) -> np.ndarray:
@@ -108,6 +226,8 @@ def masked_load(
     padded_array[tuple(copy_slices)] = ndarray[tuple(copy_slices)]
 
     result = padded_array[keys]
+    if mask is None:  # an access without a mask touches every lane
+        mask = np.ones(np.expand_dims(result, singleton_dims).shape, dtype=bool)
     assert np.expand_dims(result, singleton_dims).shape == mask.shape
 
     mask = np.squeeze(mask, singleton_dims)

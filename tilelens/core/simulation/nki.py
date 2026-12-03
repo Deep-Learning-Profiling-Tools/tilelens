@@ -12,7 +12,58 @@ except (
 import inspect
 import textwrap
 from ..frontend.nki_transform import transform_code
-from ..masked_load_store import masked_load, masked_store
+from ..masked_load_store import (
+    masked_load,
+    masked_store,
+    nki_broadcast_to,
+    tile_mask,
+    tile_shape,
+)
+
+
+def _value(x):
+    """The numpy value of an NDArray operand; other operands (scalars) as is."""
+    return x.data if isinstance(x, NDArray) else x
+
+
+def _reduce_axes(axis, ndim):
+    """The sorted, non-negative axes of a reduction over an ``ndim``-D tile. NKI takes an
+    int or a list of axes; numpy needs an int or a tuple."""
+    if axis is None:
+        return tuple(range(ndim))
+    axes = [int(a) for a in (axis if isinstance(axis, (list, tuple)) else (axis,))]
+    for a in axes:
+        if not -ndim <= a < ndim:
+            raise ValueError(f"axis {a} is out of bounds for a {ndim}-D tile")
+    return tuple(sorted(a % ndim for a in axes))
+
+
+def resolve_access(tensor, keys):
+    """The tensor and keys of an NKI load or store. NKITransformer passes the keys of
+    `nl.load(x[k])` as `keys=k`; a call it does not rewrite (e.g. in a helper function
+    outside the kernel, or with the tensor in `**kwargs`) gets the NDArray that `x[k]`
+    made, which remembers `x` and `k`, or else accesses the whole tensor (`...`)."""
+    if keys is not None:
+        if isinstance(tensor, (list, tuple)):
+            # e.g. `nl.load(tensors[0])`: indexing a Python list of tensors
+            return tensor[keys], ...
+        return tensor, keys
+    parent = getattr(tensor, "_parent", None)
+    if parent is not None:
+        return parent, tensor._keys
+    return tensor, ...
+
+
+def _extreme(dtype, lowest):
+    """Identity of a masked max (lowest) or min (highest) reduction over `dtype`."""
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        return info.min if lowest else info.max
+    return -np.inf if lowest else np.inf
+
+
+def _cast(value, dtype):
+    return np.asarray(value) if dtype is None else np.asarray(value).astype(dtype)
 
 
 class NDArray:
@@ -32,6 +83,9 @@ class NDArray:
             val = kwargs["value"]
         self._data_ptr = None
         self.data = val
+        # set by __getitem__: the NDArray and keys this one was indexed from
+        self._parent = None
+        self._keys = None
 
     @property
     def shape(self):
@@ -86,8 +140,11 @@ class NDArray:
         new_keys = [k.data if isinstance(k, NDArray) else k for k in keys]
         sliced_value = self.data[tuple(new_keys)]
 
-        # Create a new NDArray with the sliced data
-        return NDArray(value=sliced_value, name=f"{self.name}_slice")
+        # Create a new NDArray with the sliced data; it remembers where it came from, so
+        # that a load or store of it accesses this NDArray (see resolve_access)
+        ret = NDArray(value=sliced_value, name=f"{self.name}_slice")
+        ret._parent, ret._keys = self, keys
+        return ret
 
     def __setitem__(self, keys, value):
         if not isinstance(keys, tuple):
@@ -251,30 +308,43 @@ class Builder:
         else:
             return keys
 
-    def load(self, src: NDArray, keys, *, mask=None, **kwargs):
+    def load(self, src: NDArray, keys=None, *, mask=None, **kwargs):
         """Load array elements with masking for out-of-bounds errors."""
+        src, keys = resolve_access(src, keys)
         # Convert NDArray to numpy array
         ndarray = src.data
         mask_value = getattr(mask, "data", mask) if mask is not None else None
+        dtype = kwargs.pop("dtype", None)
 
         # Convert any NDArrays in keys to numpy arrays
         numpy_keys = self._convert_keys_to_numpy(keys)
 
         # Call the actual masked_load function
+        mask_value = tile_mask(ndarray, numpy_keys, mask_value)
         result = masked_load(ndarray, numpy_keys, mask=mask_value)
 
         # Convert result back to NDArray
-        return NDArray(value=result, name=f"{src.name}_masked_load", **kwargs)
+        return NDArray(
+            value=_cast(result, dtype), name=f"{src.name}_masked_load", **kwargs
+        )
 
-    def store(self, dst: NDArray, keys, value: NDArray, *, mask=None, **kwargs):
-        """Store array elements with masking for out-of-bounds errors."""
+    def store(self, dst: NDArray, value, *, keys=None, mask=None, **kwargs):
+        """Store array elements with masking for out-of-bounds errors. The signature
+        follows NKI's `store(dst, value, *, mask)`; NKITransformer adds `keys=`."""
+        dst, keys = resolve_access(dst, keys)
         # Convert NDArrays to numpy arrays
         ndarray = dst.data
-        value_array = value.data
         mask_value = getattr(mask, "data", mask) if mask is not None else None
 
         # Convert any NDArrays in keys to numpy arrays
         numpy_keys = self._convert_keys_to_numpy(keys)
+
+        # NKI broadcasts the stored value and the mask to the tile shape
+        tile_shape_ = tile_shape(ndarray, numpy_keys)
+        value_array = nki_broadcast_to(
+            _value(value), tile_shape_, what="nl.store: value"
+        ).astype(ndarray.dtype)
+        mask_value = tile_mask(ndarray, numpy_keys, mask_value, shape=tile_shape_)
 
         # Call the actual masked_store function
         masked_store(ndarray, numpy_keys, value_array, mask=mask_value)
@@ -284,14 +354,65 @@ class Builder:
     def load_transpose2d(
         self, src: NDArray, keys=None, *, mask=None, dtype=None, **kwargs
     ):
-        if keys is None:
-            keys = tuple(slice(None) for _ in range(src.data.ndim))
-        loaded = self.load(src, keys, mask=mask, **kwargs)
+        src, keys = resolve_access(src, keys)
+        loaded = self.load(src, keys=keys, mask=mask, **kwargs)
         value = loaded.data.astype(dtype) if dtype is not None else loaded.data
         return NDArray(value=value.T, name=f"{src.name}_load_transpose2d", **kwargs)
 
-    def _unary_op(self, x: NDArray, np_func, op_name, **kwargs):
-        return NDArray(value=np_func(x.data), name=f"{x.name}_{op_name}", **kwargs)
+    def _unary_op(
+        self, x: NDArray, np_func, op_name, *, dtype=None, mask=None, **kwargs
+    ):
+        return NDArray(
+            value=_cast(np_func(x.data), dtype), name=f"{x.name}_{op_name}", **kwargs
+        )
+
+    def _binary_op(self, x, y, np_func, op_name, *, dtype=None, mask=None, **kwargs):
+        return NDArray(
+            value=_cast(np_func(_value(x), _value(y)), dtype),
+            name=f"{getattr(x, 'name', 'scalar')}_{op_name}_{getattr(y, 'name', 'scalar')}",
+            **kwargs,
+        )
+
+    def _reduce(
+        self,
+        x,
+        axis,
+        np_func,
+        op_name,
+        *,
+        dtype=None,
+        mask=None,
+        keepdims=False,
+        initial=None,
+        **kwargs,
+    ):
+        if "keep_dims" in kwargs:
+            # NKI's reductions take `keepdims`, and NKI rejects `keep_dims`
+            raise TypeError(
+                f"{op_name}() got an unexpected keyword argument 'keep_dims'"
+            )
+        data = x.data
+        if data.ndim == 1:
+            data = data[:, None]  # as in NKI: a 1-D tile [P] is a [P, 1] tile
+        ndim = data.ndim
+        axes = _reduce_axes(axis, ndim)
+        if 0 in axes:
+            # as in NKI: axis 0 of a [P, ...] tile is its partition axis
+            raise ValueError(
+                f"{op_name}: reduction on the partition axis (axis 0) is not supported"
+            )
+        reduce_kwargs = {}
+        if mask is not None:
+            reduce_kwargs["where"] = nki_broadcast_to(
+                np.asarray(_value(mask), dtype=bool), data.shape, what="mask"
+            )
+            if initial is not None:
+                reduce_kwargs["initial"] = initial
+        value = np_func(data, axis=axes, keepdims=keepdims, **reduce_kwargs)
+        if not keepdims and axes == tuple(range(1, ndim)):
+            # NKI keeps a free dimension: reducing all free axes of a [P, ...] tile gives [P, 1]
+            value = np.reshape(value, (data.shape[0], 1))
+        return NDArray(value=_cast(value, dtype), name=f"{x.name}_{op_name}", **kwargs)
 
     # Elementwise operator implementations
     def exp(self, x: NDArray, **kwargs):
@@ -359,12 +480,43 @@ class Builder:
     def copy(self, x: NDArray, **kwargs):
         return self._unary_op(x, np.copy, "copy", **kwargs)
 
-    def sum(self, x: NDArray, *args, mask=None, **kwargs):
-        if mask is not None:
-            kwargs["where"] = mask.data
+    def sum(self, x: NDArray, axis, **kwargs):
+        return self._reduce(x, axis, np.sum, "sum", **kwargs)
+
+    def max(self, x: NDArray, axis, **kwargs):
+        lowest = _extreme(x.data.dtype, lowest=True)
+        return self._reduce(x, axis, np.max, "max", initial=lowest, **kwargs)
+
+    def min(self, x: NDArray, axis, **kwargs):
+        highest = _extreme(x.data.dtype, lowest=False)
+        return self._reduce(x, axis, np.min, "min", initial=highest, **kwargs)
+
+    def mean(self, x: NDArray, axis, **kwargs):
+        return self._reduce(x, axis, np.mean, "mean", **kwargs)
+
+    def add(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.add, "add", **kwargs)
+
+    def subtract(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.subtract, "subtract", **kwargs)
+
+    def divide(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.divide, "divide", **kwargs)
+
+    def maximum(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.maximum, "maximum", **kwargs)
+
+    def minimum(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.minimum, "minimum", **kwargs)
+
+    def static_cast(self, x, dtype):
         return NDArray(
-            value=x.data.sum(*args, **kwargs), name=f"{x.name}_sum", **kwargs
+            value=_cast(_value(x), dtype), name=f"{getattr(x, 'name', 'scalar')}_cast"
         )
+
+    def par_dim(self, value):
+        # Marks a partition dimension for the compiler; the size is all the simulator needs.
+        return value
 
     def square(self, x: NDArray, **kwargs):
         return self._unary_op(x, np.square, "square", **kwargs)
@@ -372,24 +524,12 @@ class Builder:
     def rsqrt(self, x: NDArray, **kwargs):
         return self._unary_op(x, lambda v: 1 / np.sqrt(v), "rsqrt", **kwargs)
 
-    def multiply(self, x: NDArray, y: NDArray, **kwargs):
-        if isinstance(y, NDArray):
-            return NDArray(
-                value=np.multiply(x.data, y.data),
-                name=f"{x.name}_multiply_{y.name}",
-                **kwargs,
-            )
-        elif np.isscalar(y):
-            return NDArray(
-                value=np.multiply(x.data, y),
-                name=f"{x.name}_multiply_scalar",
-                **kwargs,
-            )
-        else:
-            raise TypeError(f"Unsupported type for multiply: {type(y)}")
+    def multiply(self, x, y, **kwargs):
+        return self._binary_op(x, y, np.multiply, "multiply", **kwargs)
 
-    def range(self, stop):
-        return range(stop)
+    def range(self, *args, **kwargs):
+        # affine_range, sequential_range, and static_range all iterate like range()
+        return range(*args)
 
 
 nki_builder = Builder()
@@ -415,7 +555,9 @@ def nki_patch_lang(scope=None):
     # nl.shared_hbm
     # nl.psum
     _set_attr(nl, "affine_range", nki_builder.range)
-    nl.par_dim
+    _set_attr(nl, "sequential_range", nki_builder.range)
+    _set_attr(nl, "static_range", nki_builder.range)
+    _set_attr(nl, "par_dim", nki_builder.par_dim)
     _set_attr(nl, "zeros", nki_builder.zeros)
     _set_attr(nl, "mgrid", NDArray(value=np.mgrid, buffer=nl.sbuf, name="mgrid"))
     _set_attr(nl, "matmul", nki_builder.matmul)
@@ -424,6 +566,18 @@ def nki_patch_lang(scope=None):
     _set_attr(nl, "square", nki_builder.square)
     _set_attr(nl, "rsqrt", nki_builder.rsqrt)
     _set_attr(nl, "multiply", nki_builder.multiply)
+    for name in (
+        "max",
+        "min",
+        "mean",
+        "add",
+        "subtract",
+        "divide",
+        "maximum",
+        "minimum",
+        "static_cast",
+    ):
+        _set_attr(nl, name, getattr(nki_builder, name))
 
     # attention-specific
     _set_attr(nl, "load_transpose2d", nki_builder.load_transpose2d)
@@ -452,6 +606,14 @@ def nki_patch_lang(scope=None):
 def nki_unpatch_lang(scope=None):
     if scope is not None and hasattr(scope, "restore"):
         scope.restore()
+
+
+def _to_numpy(ret):
+    if isinstance(ret, NDArray):
+        return ret.data
+    if isinstance(ret, (tuple, list)):
+        return type(ret)(_to_numpy(r) for r in ret)
+    return ret
 
 
 class NKIInterpretedFunction:
@@ -520,6 +682,7 @@ class NKIInterpretedFunction:
             ret = arg
             client_manager.arg_callback(name, arg, ret)
 
+        ret = None
         for x in range(grid_dims[0]):
             for y in range(grid_dims[1]):
                 for z in range(grid_dims[2]):
@@ -530,7 +693,11 @@ class NKIInterpretedFunction:
                         client_manager.grid_idx_callback((x, y, z))
 
                     if not client_manager.pre_run_callback(self.fn):
-                        return
-                    self.fn(*args, **kwargs)
+                        return _to_numpy(ret)
+                    ret = self.fn(*args, **kwargs)
                     if not client_manager.post_run_callback(self.fn):
-                        return
+                        # a client that needs no more programs stops the grid early
+                        return _to_numpy(ret)
+        # Kernels that allocate their outputs in shared HBM return them; every program
+        # returns the same arrays, so return the last program's, as numpy arrays.
+        return _to_numpy(ret)

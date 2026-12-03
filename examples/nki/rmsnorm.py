@@ -38,9 +38,8 @@ def nki_rmsnorm_kernel(a_tensor, g_tensor, result):
         # Compute element-wise square of a_tensor
         in_square = nl.square(a_tile)
 
-        # Calculate sum of squared elements, along last dimension
-        # square_sum = nl.sum(in_square, axis=[1], mask=mask) #[:, None]
-        square_sum = nl.sum(in_square, axis=1, mask=mask)[:, None]
+        # Calculate sum of squared elements, along last dimension: [B_TILE, 1]
+        square_sum = nl.sum(in_square, axis=1, mask=mask)
 
         # Scale and get a reciprocal
         mean = square_sum / D
