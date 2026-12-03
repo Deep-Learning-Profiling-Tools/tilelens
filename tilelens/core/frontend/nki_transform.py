@@ -1,5 +1,20 @@
 import ast
-from typing import cast
+import types
+from typing import Any, cast
+
+_ISA_MODULE = "neuronxcc.nki.isa"
+
+
+def _dotted_name(node: ast.AST) -> list[str] | None:
+    """`["a", "b", "c"]` for the expression `a.b.c`; None for any other expression."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return parts[::-1]
 
 
 class NKITransformer(ast.NodeTransformer):
@@ -11,9 +26,27 @@ class NKITransformer(ast.NodeTransformer):
        where <func> is one of {load, store, load_transpose2d}, wherever the call
        appears (e.g. nested in another call, as in `nl.store(o[i], nl.load(x[i]))`)
     - `nisa.dma_copy(dst=o[...], src=x[...])` and `nisa.dma_transpose(x[...])` -> keys passed
-       as `dst_keys` / `src_keys`
+       as `dst_keys` / `src_keys`, wherever the kernel names the ISA module: `nisa`, `nki.isa`,
+       or an alias that `namespace` (the kernel's globals) binds to it
     - strips out kernel decorators
     """
+
+    def __init__(self, namespace: dict[str, Any] | None = None):
+        super().__init__()
+        self.namespace = namespace or {}
+
+    def _is_isa_module(self, node: ast.AST) -> bool:
+        parts = _dotted_name(node)
+        if parts is None:
+            return False
+        if parts[0] in self.namespace:
+            obj = self.namespace[parts[0]]
+            for attr in parts[1:]:
+                obj = getattr(obj, attr, None)
+            if isinstance(obj, types.ModuleType):
+                return obj.__name__ == _ISA_MODULE
+        # A name the globals do not bind (e.g. imported inside an enclosing function)
+        return parts[-1] in ("isa", "nisa")
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
         node.decorator_list = []
@@ -30,9 +63,8 @@ class NKITransformer(ast.NodeTransformer):
         """`nisa.dma_copy(dst=o[...], src=x[...])` -> `nisa.dma_copy(dst=o, dst_keys=..., src=x, src_keys=...)`"""
         if not (
             isinstance(call_node.func, ast.Attribute)
-            and isinstance(call_node.func.value, ast.Name)
-            and call_node.func.value.id == "nisa"
             and call_node.func.attr in ("dma_copy", "dma_transpose")
+            and self._is_isa_module(call_node.func.value)
         ):
             return None
         args = list(call_node.args)
@@ -112,9 +144,10 @@ class NKITransformer(ast.NodeTransformer):
         return process_key(node)
 
 
-def transform_code(source_code: str) -> str:
+def transform_code(source_code: str, namespace: dict[str, Any] | None = None) -> str:
+    """`source_code` rewritten by NKITransformer; `namespace` holds the globals it runs in."""
     tree = ast.parse(source_code)
-    transformer = NKITransformer()
+    transformer = NKITransformer(namespace)
     new_tree = transformer.visit(tree)
     ast.fix_missing_locations(new_tree)
     return ast.unparse(new_tree)

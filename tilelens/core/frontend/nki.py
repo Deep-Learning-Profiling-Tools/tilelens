@@ -19,7 +19,12 @@ from .base import AdapterResult, Frontend, _LangPatchScope, register_frontend
 HAS_NKI = False
 nki_builder = None
 try:
-    from tilelens.core.simulation.nki import NDArray, full_keys, nki_builder  # type: ignore
+    from tilelens.core.simulation.nki import (  # type: ignore
+        NDArray,
+        convert_nki_keys,
+        full_keys,
+        nki_builder,
+    )
 
     HAS_NKI = True
 except ModuleNotFoundError:
@@ -31,6 +36,27 @@ def _nki_dot_adapter(x: Any, y: Any, *_args: Any, **_kwargs: Any) -> AdapterResu
     if _kwargs.get("transpose_x", False):
         x = NDArray(value=x.data.T, name=x.name)
     return AdapterResult(x, y)
+
+
+def _nki_access(tensor: Any, keys: Any, mask: Any) -> AdapterResult:
+    """An access `tensor[keys]` as (tensor, mask, numpy keys): the keys the interpreter
+    accesses the tensor with, so clients see the same tile. Without keys (`nl.load(t)`),
+    the whole tensor."""
+    keys = full_keys(tensor) if keys is None else keys
+    return AdapterResult(tensor, mask, convert_nki_keys(keys, tensor.data.shape))
+
+
+# Named as Builder.load / Builder.store name them: kernels pass `src=` / `dst=`.
+def _nki_load_adapter(
+    src: Any, keys: Any = None, *_args: Any, mask: Any = None, **_kwargs: Any
+) -> AdapterResult:
+    return _nki_access(src, keys, mask)
+
+
+def _nki_store_adapter(
+    dst: Any, keys: Any = None, *_args: Any, mask: Any = None, **_kwargs: Any
+) -> AdapterResult:
+    return _nki_access(dst, keys, mask)
 
 
 def _nki_reduce_sum_adapter(
@@ -62,22 +88,8 @@ if HAS_NKI:
     NKI_ADAPTERS = {
         ProgramId: lambda axis, *_args, **_kwargs: AdapterResult(axis),
         Allocate: lambda *_args, **_kwargs: AdapterResult(),
-        # `nl.load(t)` and `nl.store(t, value=v)` access the whole tensor.
-        Load: lambda src, keys=None, *, mask=None, **_kwargs: AdapterResult(
-            src,
-            mask,
-            full_keys(src) if keys is None else keys,
-        ),
-        Store: lambda dst,
-        keys=None,
-        value=None,
-        *,
-        mask=None,
-        **_kwargs: AdapterResult(
-            dst,
-            mask,
-            full_keys(dst) if keys is None else keys,
-        ),
+        Load: _nki_load_adapter,
+        Store: _nki_store_adapter,
         Dot: _nki_dot_adapter,
         ReduceSum: _nki_reduce_sum_adapter,
     }

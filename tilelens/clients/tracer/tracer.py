@@ -100,19 +100,6 @@ class Tracer(Client):
             assert hasattr(ret, "data")
             self.tensors.append(ret)
 
-        def _convert_keys_to_numpy(keys):
-            """Convert any NDArrays in keys to numpy arrays."""
-            if isinstance(keys, (tuple, list)):
-                return tuple(_convert_keys_to_numpy(k) for k in keys)
-            if isinstance(keys, slice):  # e.g. nl.ds(start, size) with a computed start
-                part = (
-                    lambda v: v
-                    if v is None or isinstance(v, int)
-                    else int(np.asarray(getattr(v, "data", v)))
-                )  # noqa: E731
-                return slice(part(keys.start), part(keys.stop), part(keys.step))
-            return keys.data if hasattr(keys, "data") else keys
-
         @self.lock_fn
         def pre_load_callback(ptr, mask, keys):
             if not self.sample:
@@ -123,8 +110,7 @@ class Tracer(Client):
                 tensor = self._get_tensor(first_ptr)
                 offsets = ptr.data - tensor.data_ptr()
                 mask_data = mask.data
-            else:
-                keys = _convert_keys_to_numpy(keys)
+            else:  # NKI: numpy keys, from the Load adapter
                 offsets, mask_data = _nki_offsets_and_mask(ptr, keys, mask)
                 tensor = ptr
 
@@ -142,8 +128,7 @@ class Tracer(Client):
                 tensor = self._get_tensor(first_ptr)
                 offsets = ptr.data - tensor.data_ptr()
                 mask_data = mask.data
-            else:
-                keys = _convert_keys_to_numpy(keys)
+            else:  # NKI: numpy keys, from the Store adapter
                 offsets, mask_data = _nki_offsets_and_mask(ptr, keys, mask)
                 tensor = ptr
 

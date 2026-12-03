@@ -106,36 +106,106 @@ def _partition_aligned(operand, ndim):
     return value
 
 
+def _is_index(x):
+    return getattr(x, "is_index", False)
+
+
 def _aligned_pair(a, b):
+    """The values of two operands as NKI broadcasts them: a 1-D tile along the partition
+    axis of an N-D tile (see _partition_aligned). Index expressions, built from `nl.arange`
+    or `nl.mgrid`, broadcast as numpy does: `nl.arange(128)[:, None] * 128 + nl.arange(128)`
+    is [128, 128]."""
     va, vb = _value(a), _value(b)
+    if _is_index(a) or _is_index(b):
+        return va, vb
     return _partition_aligned(va, np.ndim(vb)), _partition_aligned(vb, np.ndim(va))
+
+
+def _fit_to_slot(value, shape):
+    """`value` reshaped to a slot of `shape` when both have the same partition dimension and
+    differ only in free dimensions of size 1, as when a [P, 1] reduction result goes into a
+    [P] slot. Any other value is returned as is, for numpy to broadcast or reject: a [8, 4]
+    tile put into a [4, 8] slot is a layout error, not a reshape."""
+    shape = tuple(shape)
+    free = lambda s: tuple(d for d in s[1:] if d != 1)
+    if (
+        value.shape != shape
+        and value.ndim
+        and shape
+        and value.shape[0] == shape[0]
+        and free(value.shape) == free(shape)
+    ):
+        return value.reshape(shape)
+    return value
+
+
+def _key(key):
+    """One NKI index as numpy indexes with it: an NDArray as its array (a 0-d integer one
+    as an int), and a slice with computed bounds (`nl.ds(start, size)`) with int bounds."""
+    if isinstance(key, slice):
+        return slice(_int(key.start), _int(key.stop), _int(key.step))
+    key = _value(key)
+    if isinstance(key, np.ndarray) and key.ndim == 0 and key.dtype.kind in "iu":
+        return int(key)
+    return key
 
 
 def _expand_oob_slices(keys, shape):
     """NKI tiles keep their size when a slice runs past the tensor; numpy truncates the slice.
     If a key of ints and slices has a slice out of range, index with one array per slice
     instead (laid out like the slices' outer product), so the tile keeps its shape and the
-    out-of-bounds lanes reach masked_load's checks."""
-    keys = keys if isinstance(keys, tuple) else (keys,)
-    keys = tuple(
-        int(k) if isinstance(k, np.ndarray) and k.ndim == 0 else k for k in keys
-    )
+    out-of-bounds lanes reach masked_load's checks. A negative bound counts from the end,
+    as in numpy."""
     if not all(isinstance(k, (slice, int, np.integer)) for k in keys):
         return keys
-    ranges = []
+    slices = []  # (dim, start, step, length) of each slice
+    out_of_range = False
     for dim, k in enumerate(keys):
-        if isinstance(k, slice) and dim < len(shape):
-            start = 0 if k.start is None else k.start
-            stop = shape[dim] if k.stop is None else k.stop
-            ranges.append(
-                (dim, np.arange(start, stop, 1 if k.step is None else k.step))
-            )
-    if not any(r.size and (r.min() < 0 or r.max() >= shape[d]) for d, r in ranges):
+        if not isinstance(k, slice) or dim >= len(shape):
+            continue
+        size = shape[dim]
+        step = 1 if k.step is None else k.step
+        if step <= 0:  # leave reversed slices to numpy
+            return keys
+        start = 0 if k.start is None else k.start
+        stop = size if k.stop is None else k.stop
+        start = max(0, start + size) if start < 0 else start
+        stop = max(0, stop + size) if stop < 0 else stop
+        length = max(0, -(-(stop - start) // step))
+        out_of_range |= length > 0 and start + (length - 1) * step >= size
+        slices.append((dim, start, step, length))
+    if not out_of_range:
         return keys
     out = list(keys)
-    for i, (dim, r) in enumerate(ranges):
-        out[dim] = r.reshape((1,) * i + (-1,) + (1,) * (len(ranges) - i - 1))
+    for i, (dim, start, step, length) in enumerate(slices):
+        r = start + step * np.arange(length)
+        out[dim] = r.reshape((1,) * i + (-1,) + (1,) * (len(slices) - i - 1))
     return tuple(out)
+
+
+def convert_nki_keys(keys, shape):
+    """The numpy keys of the NKI access `tensor[keys]` to a tensor of `shape`. The
+    interpreter and the analysis clients (through the Load / Store adapters) both use it,
+    so they see the same tile."""
+    keys = keys if isinstance(keys, tuple) else (keys,)
+    return _expand_oob_slices(tuple(_key(k) for k in keys), shape)
+
+
+def _check_oob_mode(oob_mode):
+    if oob_mode != nisa.oob_mode.error:
+        raise NotImplementedError(
+            f"DMA with oob_mode={oob_mode!r} is not supported by the interpreter"
+        )
+
+
+def _dma_access(tensor, keys):
+    """The tensor and keys that a DMA accesses. A tile the kernel subscripted itself, as
+    `dst=o[i]` in a call that NKITransformer did not rewrite, stands for `o` and `i`, so
+    clients see the access to `o`."""
+    base = getattr(tensor, "_base", None)
+    if keys is None and base is not None and base._base is None:
+        return base, tensor._keys
+    return tensor, keys
 
 
 def _cast(value, dtype):
@@ -143,9 +213,11 @@ def _cast(value, dtype):
 
 
 class NDArray:
-    def __init__(self, buffer=None, name="", **kwargs):
+    def __init__(self, buffer=None, name="", *, is_index=False, **kwargs):
         self.buffer = buffer
         self.name = name
+        # An index expression (from nl.arange or nl.mgrid), not a tile
+        self.is_index = is_index
         self.kwargs = kwargs
         val = None
         if "shape" in kwargs and "dtype" in kwargs:
@@ -159,6 +231,9 @@ class NDArray:
             val = kwargs["value"]
         self._data_ptr = None
         self.data = val
+        # For a tile subscripted from another (`t[keys]`): `t` and the numpy keys.
+        self._base = None
+        self._keys = None
 
     @property
     def shape(self):
@@ -206,39 +281,54 @@ class NDArray:
         """Implement slicing operations for NDArray"""
         if self.data is None:
             raise AttributeError("NDArray has no value to slice")
-        if not isinstance(keys, tuple):
-            keys = (keys,)
-
-        # Apply the slicing to the underlying numpy array
-        new_keys = [k.data if isinstance(k, NDArray) else k for k in keys]
-        sliced_value = self.data[tuple(new_keys)]
-
-        # Create a new NDArray with the sliced data
-        return NDArray(value=sliced_value, name=f"{self.name}_slice")
+        keys = convert_nki_keys(keys, self.data.shape)
+        sliced = NDArray(
+            value=self.data[keys], name=f"{self.name}_slice", is_index=self.is_index
+        )
+        sliced._base, sliced._keys = self, keys
+        return sliced
 
     def __setitem__(self, keys, value):
-        if not isinstance(keys, tuple):
-            keys = (keys,)
-
-        # Apply the slicing to the underlying numpy array
-        new_keys = tuple(k.data if isinstance(k, NDArray) else k for k in keys)
-        target_shape = self.data[new_keys].shape
-        value = np.asarray(value.data if isinstance(value, NDArray) else value)
-        if value.shape != target_shape and value.size == int(np.prod(target_shape)):
-            value = value.reshape(target_shape)  # e.g. a [P, 1] result into a [P] slot
-        self.data[new_keys] = value
-
+        keys = convert_nki_keys(keys, self.data.shape)
+        value = np.asarray(_value(value))
+        try:
+            self.data[keys] = value
+        except ValueError:
+            # e.g. a [P, 1] result into a [P] slot, which numpy does not broadcast
+            fitted = _fit_to_slot(value, self.data[keys].shape)
+            if fitted is value:
+                raise
+            self.data[keys] = fitted
         return self
+
+    def _assign(self, value):
+        """Write `value` to every element of this tile, and through to the tiles it was
+        subscripted from: in NKI, `acc[i_p, 1]` names elements of `acc`, where numpy's
+        fancy indexing made a copy."""
+        self[...] = value
+        self._write_through()
+
+    def _write_through(self):
+        """Write this tile's elements to the tiles it was subscripted from, where numpy
+        made a copy."""
+        tile = self
+        while tile._base is not None:
+            if not np.may_share_memory(tile.data, tile._base.data):
+                tile._base[tile._keys] = tile.data
+            tile = tile._base
 
     def _binary_op(self, other, op_func, op_name, op_symbol):
         if isinstance(other, NDArray):
             return NDArray(
-                value=op_func(*_aligned_pair(self.data, other.data)),
+                value=op_func(*_aligned_pair(self, other)),
                 name=f"{self.name}_{op_name}_{other.name}",
+                is_index=self.is_index or other.is_index,
             )
         elif np.isscalar(other):
             return NDArray(
-                value=op_func(self.data, other), name=f"{self.name}_{op_name}_scalar"
+                value=op_func(self.data, other),
+                name=f"{self.name}_{op_name}_scalar",
+                is_index=self.is_index,
             )
         raise TypeError(
             f"Unsupported operand type(s) for {op_symbol}: 'NDArray' and '{type(other).__name__}'"
@@ -247,12 +337,15 @@ class NDArray:
     def _rbinary_op(self, other, op_func, op_name, op_symbol):
         if isinstance(other, NDArray):
             return NDArray(
-                value=op_func(*_aligned_pair(other.data, self.data)),
+                value=op_func(*_aligned_pair(other, self)),
                 name=f"{other.name}_{op_name}_{self.name}",
+                is_index=self.is_index or other.is_index,
             )
         elif np.isscalar(other):
             return NDArray(
-                value=op_func(other, self.data), name=f"scalar_{op_name}_{self.name}"
+                value=op_func(other, self.data),
+                name=f"scalar_{op_name}_{self.name}",
+                is_index=self.is_index,
             )
         raise TypeError(
             f"Unsupported operand type(s) for {op_symbol}: '{type(other).__name__}' and 'NDArray'"
@@ -303,13 +396,17 @@ class NDArray:
 
     def reshape(self, *args, **kwargs):
         return NDArray(
-            value=self.data.reshape(*args), name=f"{self.name}_reshape", **kwargs
+            value=self.data.reshape(*args),
+            name=f"{self.name}_reshape",
+            is_index=self.is_index,
+            **kwargs,
         )
 
     def broadcast_to(self, *args, **kwargs):
         return NDArray(
             value=np.broadcast_to(self.data, *args),
             name=f"{self.name}_broadcast_to",
+            is_index=self.is_index,
             **kwargs,
         )
 
@@ -319,7 +416,7 @@ class GridIndices(NDArray):
     also names them `.p` (the partition axis), `.x`, `.y`, and `.z` (the free axes)."""
 
     def _axis(self, i):
-        return NDArray(value=self.data[i], name=f"{self.name}_{i}")
+        return NDArray(value=self.data[i], name=f"{self.name}_{i}", is_index=True)
 
     def __iter__(self):
         return (self._axis(i) for i in range(self.data.shape[0]))
@@ -339,7 +436,7 @@ class MGrid:
             else k
             for k in keys
         )
-        return GridIndices(value=np.mgrid[keys], name="mgrid")
+        return GridIndices(value=np.mgrid[keys], name="mgrid", is_index=True)
 
 
 class Builder:
@@ -399,7 +496,7 @@ class Builder:
         )
 
     def arange(self, *args):
-        return NDArray(value=np.arange(*args))
+        return NDArray(value=np.arange(*args), is_index=True)
 
     def program_id(self, axis: int):
         if axis == 0:
@@ -411,17 +508,6 @@ class Builder:
         else:
             raise ValueError(f"Invalid axis: {axis}. Must be 0, 1, or 2.")
 
-    def _convert_keys_to_numpy(self, keys):
-        """Convert any NDArrays in keys to numpy arrays."""
-        if isinstance(keys, (tuple, list)):
-            return tuple(self._convert_keys_to_numpy(k) for k in keys)
-        elif isinstance(keys, NDArray):
-            return keys.data
-        elif isinstance(keys, slice):  # e.g. nl.ds(start, size) with a computed start
-            return slice(_int(keys.start), _int(keys.stop), _int(keys.step))
-        else:
-            return keys
-
     def load(self, src: NDArray, keys=None, *, mask=None, **kwargs):
         """Load array elements with masking for out-of-bounds errors."""
         # Convert NDArray to numpy array
@@ -429,12 +515,9 @@ class Builder:
         mask_value = getattr(mask, "data", mask) if mask is not None else None
         dtype = kwargs.pop("dtype", None)
         keys = full_keys(src) if keys is None else keys
-
-        # Convert any NDArrays in keys to numpy arrays
-        numpy_keys = self._convert_keys_to_numpy(keys)
+        numpy_keys = convert_nki_keys(keys, ndarray.shape)
 
         # Call the actual masked_load function
-        numpy_keys = _expand_oob_slices(numpy_keys, ndarray.shape)
         mask_value = tile_mask(ndarray, numpy_keys, mask_value)
         result = masked_load(ndarray, numpy_keys, mask=mask_value)
 
@@ -451,18 +534,12 @@ class Builder:
         ndarray = dst.data
         mask_value = getattr(mask, "data", mask) if mask is not None else None
         keys = full_keys(dst) if keys is None else keys
-
-        # Convert any NDArrays in keys to numpy arrays
-        numpy_keys = self._convert_keys_to_numpy(keys)
+        numpy_keys = convert_nki_keys(keys, ndarray.shape)
 
         # NKI broadcasts the stored value and the mask to the tile shape
-        numpy_keys = _expand_oob_slices(numpy_keys, ndarray.shape)
         tile_shape_ = tile_shape(ndarray, numpy_keys)
-        value_array = np.asarray(_value(value))
-        same_size = value_array.size == int(np.prod(tile_shape_))
-        if value_array.shape != tile_shape_ and same_size:
-            # e.g. a [P, 1] reduction stored into a 1-D slice
-            value_array = value_array.reshape(tile_shape_)
+        # e.g. a [P, 1] reduction stored into a 1-D slice
+        value_array = _fit_to_slot(np.asarray(_value(value)), tile_shape_)
         value_array = np.broadcast_to(value_array, tile_shape_).astype(ndarray.dtype)
         mask_value = tile_mask(ndarray, numpy_keys, mask_value)
 
@@ -696,21 +773,20 @@ class Builder:
         return impl(NDArray(value=np.asarray(value))).data
 
     def _reduce_into(self, reduce_op, value, reduce_res):
-        # Reduce along the free axes into `reduce_res`, a [P, 1] tile.
+        # Reduce along the free axes into `reduce_res`, a [P, 1] tile, which may be a
+        # subscript of another tile, such as `acc[i_p, 1]`.
         if reduce_op is None or reduce_res is None:
             return
         reduced = _ufunc(reduce_op).reduce(
             value, axis=_free_axes(value.ndim), keepdims=True
         )
-        reduce_res.data[...] = np.broadcast_to(
-            reduced.reshape(
-                reduce_res.data.shape[:1] + (1,) * (reduce_res.data.ndim - 1)
-            ),
-            reduce_res.data.shape,
-        )
+        reduce_res._assign(reduced)
 
     def nc_matmul(self, stationary, moving, *, mask=None, **kwargs):
-        # stationary.T @ moving on the Tensor Engine, accumulated in fp32 (PSUM).
+        # stationary.T @ moving on the Tensor Engine, accumulated in fp32 (PSUM). The other
+        # arguments are hints that leave the result as is: `is_transpose` says that `moving`
+        # is an identity matrix, `is_*_onezero` that an operand holds only ones and zeros,
+        # and `tile_position` / `tile_size` place the matmul on the PE array.
         value = np.matmul(
             stationary.data.astype(np.float32).T, moving.data.astype(np.float32)
         )
@@ -731,16 +807,24 @@ class Builder:
         scale=1.0,
         reduce_op=None,
         reduce_res=None,
+        reduce_cmd=nisa.reduce_cmd.idle,
         mask=None,
         dtype=None,
         **kwargs,
     ):
-        nd = data.data.ndim
+        if reduce_cmd not in (nisa.reduce_cmd.idle, nisa.reduce_cmd.reset_reduce):
+            # These keep the Scalar Engine's accumulators across instructions, which the
+            # interpreter does not model (NKI's simulator ignores them).
+            raise NotImplementedError(
+                f"nisa.activation with reduce_cmd={reduce_cmd!r} is not supported by "
+                "the interpreter"
+            )
+        ndim = data.data.ndim
         value = data.data.astype(np.float32) * np.asarray(
-            _partition_aligned(scale, nd), dtype=np.float32
+            _partition_aligned(scale, ndim), dtype=np.float32
         )
         if bias is not None:
-            value = value + _partition_aligned(bias, nd)
+            value = value + _partition_aligned(bias, ndim)
         value = self._activate(op, value)
         self._reduce_into(reduce_op, value, reduce_res)
         return NDArray(
@@ -867,15 +951,20 @@ class Builder:
         src_keys=None,
         mask=None,
         dst_rmw_op=None,
+        oob_mode=nisa.oob_mode.error,
         **kwargs,
     ):
         # A DMA transfer reads `src[src_keys]` and writes `dst[dst_keys]`; both go through
         # load/store, so analysis clients see them as a load and a store.
+        _check_oob_mode(oob_mode)
+        src, src_keys = _dma_access(src, src_keys)
+        dst, dst_keys = _dma_access(dst, dst_keys)
         value = self.load(src, src_keys, mask=mask)
         if dst_rmw_op is not None:
             current = self.load(dst, dst_keys, mask=mask)
             value = NDArray(value=_ufunc(dst_rmw_op)(current.data, value.data))
         self.store(dst, dst_keys, value, mask=mask)
+        dst._write_through()  # e.g. dst=t[i][j], of which numpy's indexing made copies
 
     def scalar_tensor_tensor(
         self,
@@ -948,9 +1037,19 @@ class Builder:
         return NDArray(value=_cast(_value(expr), dtype), name="iota")
 
     def dma_transpose(
-        self, src, *, src_keys=None, axes=None, mask=None, dtype=None, **kwargs
+        self,
+        src,
+        *,
+        src_keys=None,
+        axes=None,
+        mask=None,
+        dtype=None,
+        oob_mode=nisa.oob_mode.error,
+        **kwargs,
     ):
         # A DMA read of `src[src_keys]` (seen by clients as a load), transposed.
+        _check_oob_mode(oob_mode)
+        src, src_keys = _dma_access(src, src_keys)
         value = self.load(src, src_keys, mask=mask).data
         value = np.transpose(value) if axes is None else np.transpose(value, axes)
         return NDArray(value=_cast(value, dtype), name=f"{src.name}_dma_transpose")
@@ -1123,7 +1222,7 @@ class NKIInterpretedFunction:
             # Get the source code of the function (stripped of leading indents in case it was defined in scope)
             source_code = textwrap.dedent(inspect.getsource(self.fn))
             # Transform the source code using the AST transformer
-            transformed_code = transform_code(source_code)
+            transformed_code = transform_code(source_code, self.fn.__globals__)
             # Create a new function from the transformed code
             exec_globals = self.fn.__globals__.copy()
             import random

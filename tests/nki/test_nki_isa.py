@@ -7,6 +7,7 @@ import pytest
 try:
     from neuronxcc import nki
     import neuronxcc.nki.isa as nisa
+    import neuronxcc.nki.isa as ni  # another alias, which the DMA rewrite must also find
     import neuronxcc.nki.language as nl
 except ModuleNotFoundError:
     pytest.skip(
@@ -132,6 +133,65 @@ def partition_kernel(x, scale):
     return out, tot
 
 
+def operators_kernel(x, s):
+    # Operators and nl functions broadcast a 1-D tile along the partition axis.
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    t = nl.load(x)
+    v = nl.load(s[0 : x.shape[0], 0])  # 1-D: one value per partition
+    nl.store(out, value=nl.add(t + v, t * v))
+    return out
+
+
+def masked_oob_kernel(x):
+    # A masked slice one column past the tensor, whose last lane is masked off.
+    out = nl.ndarray((x.shape[0], x.shape[1] - 1), dtype=x.dtype, buffer=nl.shared_hbm)
+    t = nl.load(
+        x[:, 1 : x.shape[1] + 1], mask=nl.arange(x.shape[1])[None, :] < x.shape[1] - 1
+    )
+    nl.store(out, value=t[:, 0 : x.shape[1] - 1])
+    return out
+
+
+def dma_spellings_kernel(x):
+    # dma_copy through other names of the ISA module, with subscripts that numpy copies.
+    engine = nisa  # a local alias, which only the interpreter's fallback sees
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    out2 = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    buf = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.sbuf)
+    i_p = nl.arange(x.shape[0])[:, None]
+    i_f = nl.arange(x.shape[1])[None, :]
+    ni.dma_copy(dst=buf, src=x[i_p, i_f])
+    nki.isa.dma_copy(dst=out[i_p, i_f], src=buf)
+    engine.dma_copy(dst=out2[i_p, i_f], src=buf)
+    return out, out2
+
+
+def ds_tile_kernel(x):
+    # nl.ds with a computed start, on an SBUF tile.
+    out = nl.ndarray((x.shape[0], 8), dtype=x.dtype, buffer=nl.shared_hbm)
+    t = nl.load(x)
+    start = nl.program_id(0) * 8 + 4
+    nl.store(out, value=nisa.tensor_copy(t[:, nl.ds(start, 8)]))
+    return out
+
+
+def reduce_res_slice_kernel(x):
+    # activation's reduction into a subscript of a tile, which numpy's indexing copies.
+    out = nl.ndarray((x.shape[0], 3), dtype=nl.float32, buffer=nl.shared_hbm)
+    t = nl.load(x)
+    acc = nl.zeros((x.shape[0], 3), dtype=nl.float32)
+    i_p = nl.arange(x.shape[0])[:, None]
+    nisa.activation(
+        op=nl.exp,
+        data=t,
+        reduce_op=np.add,
+        reduce_res=acc[i_p, 1],
+        reduce_cmd=nisa.reduce_cmd.reset_reduce,
+    )
+    nl.store(out, value=acc)
+    return out
+
+
 rng = np.random.default_rng(0)
 
 
@@ -165,8 +225,40 @@ rng = np.random.default_rng(0)
                 (0.1 * rng.standard_normal((128, 2))).astype(np.float32),
             ),
         ),
+        (
+            operators_kernel,
+            (1,),
+            (
+                rng.standard_normal((128, 64)).astype(np.float32),
+                rng.standard_normal((128, 2)).astype(np.float32),
+            ),
+        ),
+        (masked_oob_kernel, (1,), (rng.standard_normal((128, 32)).astype(np.float32),)),
+        (
+            dma_spellings_kernel,
+            (1,),
+            (rng.standard_normal((128, 32)).astype(np.float32),),
+        ),
+        (ds_tile_kernel, (1,), (rng.standard_normal((128, 32)).astype(np.float32),)),
+        (
+            reduce_res_slice_kernel,
+            (1,),
+            (rng.standard_normal((128, 16)).astype(np.float32),),
+        ),
     ],
-    ids=["matmul", "vector", "grid", "dma_slices", "misc", "partition"],
+    ids=[
+        "matmul",
+        "vector",
+        "grid",
+        "dma_slices",
+        "misc",
+        "partition",
+        "operators",
+        "masked_oob",
+        "dma_spellings",
+        "ds_tile",
+        "reduce_res_slice",
+    ],
 )
 def test_isa_kernels_match_nki_simulator(kernel, grid, args):
     tilelens.clear()
@@ -212,3 +304,136 @@ def test_out_of_range_slice_raises_like_nki():
         nki.simulate_kernel(nki.jit(oob_slice_kernel)[(1,)], x)
     with pytest.raises(IndexError):
         tilelens.trace(client=Tracer(), frontend="nki")(oob_slice_kernel)[(1,)](x)
+
+
+def test_masked_out_of_range_slice_is_traced_as_the_full_tile():
+    # The tracer sees the tile the interpreter loads: all 32 columns, the last one masked.
+    tilelens.clear()
+    from tilelens.core.data import Load
+    from tilelens.core.trace import launches
+
+    x = rng.standard_normal((128, 32)).astype(np.float32)
+    tilelens.trace(client=Tracer(), frontend="nki")(masked_oob_kernel)[(1,)](x)
+    load = next(r for r in launches[-1].records if isinstance(r, Load))
+    assert load.masks.shape == (128, 32)
+    assert load.masks[:, :31].all() and not load.masks[:, 31].any()
+    columns_1_to_31 = (np.arange(128)[:, None] * 32 + np.arange(1, 32)) * x.itemsize
+    np.testing.assert_array_equal(load.offsets[:, :31], columns_1_to_31)
+
+
+def negative_slice_kernel(x):
+    out = nl.ndarray((128, x.shape[1]), dtype=x.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.load(x[-128:, :]))
+    return out
+
+
+def test_negative_slice_bounds_count_from_the_end():
+    # As in numpy. (NKI's simulator reads x[-128:, :] of a [200, 4] tensor as 328
+    # partitions and rejects it.)
+    tilelens.clear()
+    x = rng.standard_normal((200, 4)).astype(np.float32)
+    traced = tilelens.trace(client=Tracer(), frontend="nki")(negative_slice_kernel)
+    got = traced[(1,)](x)
+    np.testing.assert_array_equal(got, x[-128:])
+
+
+def index_kernel(x):
+    out = nl.ndarray((128, 64), dtype=nl.int32, buffer=nl.shared_hbm)
+    out2 = nl.ndarray((128, 64), dtype=nl.int32, buffer=nl.shared_hbm)
+    i_p = nl.arange(128)[:, None]
+    i_f = nl.arange(64)
+    nl.store(out, value=nisa.iota(i_p * 64 + i_f, dtype=nl.int32))
+    nl.store(out2, value=nisa.iota(nl.arange(64) + i_p * 64, dtype=nl.int32))
+    return out, out2
+
+
+def test_index_expressions_broadcast_like_numpy():
+    # Unlike tiles, 1-D index expressions are not aligned with the partition axis. (NKI's
+    # simulator rejects arithmetic on a 1-D nl.arange.)
+    tilelens.clear()
+    x = np.zeros((128, 64), dtype=np.float32)
+    got = tilelens.trace(client=Tracer(), frontend="nki")(index_kernel)[(1,)](x)
+    want = np.arange(128)[:, None] * 64 + np.arange(64)
+    for g in got:
+        np.testing.assert_array_equal(g, want)
+
+
+def test_a_slice_with_a_computed_start_subscripts_a_tile():
+    # nl.ds(start, size) with an NDArray start, as nl.load and nl.store already take it.
+    from tilelens.core.simulation.nki import NDArray, nki_builder
+
+    tile = NDArray(value=np.arange(64, dtype=np.float32).reshape(4, 16))
+    start = NDArray(value=np.array(4))
+    got = tile[:, nki_builder.ds(start, 4)]
+    np.testing.assert_array_equal(got.data, tile.data[:, 4:8])
+    tile[:, nki_builder.ds(start, 4)] = NDArray(value=np.zeros((4, 4), np.float32))
+    assert not tile.data[:, 4:8].any() and tile.data[:, 8:].all()
+
+
+def test_a_dma_into_a_subscripted_tile_writes_through():
+    # A DMA the transformer did not rewrite, into a subscript of a subscript that numpy's
+    # fancy indexing made copies of, still writes to the tensor.
+    from tilelens.core.simulation.nki import NDArray, nki_builder
+
+    o = NDArray(value=np.zeros((4, 8), dtype=np.float32))
+    rows = NDArray(value=np.arange(4)[:, None])
+    cols = NDArray(value=np.arange(8)[None, :])
+    src = NDArray(value=np.ones((4, 8), dtype=np.float32))
+    nki_builder.dma_copy(dst=o[rows, cols][rows, cols], src=src)
+    assert o.data.all()
+
+
+def wrong_layout_store_kernel(x):
+    out = nl.ndarray((x.shape[1], x.shape[0]), dtype=x.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.load(x))  # a missing transpose
+    return out
+
+
+def test_a_tile_of_another_layout_is_not_reshaped():
+    from tilelens.core.simulation.nki import NDArray
+
+    x = np.arange(32, dtype=np.float32).reshape(4, 8)
+    with pytest.raises(ValueError):
+        nki.simulate_kernel(nki.jit(wrong_layout_store_kernel)[(1,)], x)
+    tilelens.clear()
+    with pytest.raises(ValueError):
+        tilelens.trace(client=Tracer(), frontend="nki")(wrong_layout_store_kernel)[
+            (1,)
+        ](x)
+    buf = NDArray(value=np.zeros((8, 4), dtype=np.float32))
+    with pytest.raises(ValueError):
+        buf[0:8, 0:4] = NDArray(value=x)
+    buf[:, 0] = NDArray(value=np.ones((8, 1), dtype=np.float32))  # [P, 1] into [P]
+    np.testing.assert_array_equal(buf.data[:, 0], np.ones(8))
+
+
+def accumulate_kernel(x):
+    out = nl.ndarray((x.shape[0], 1), dtype=nl.float32, buffer=nl.shared_hbm)
+    t = nl.load(x)
+    acc = nl.zeros((x.shape[0], 1), dtype=nl.float32)
+    for _ in nl.affine_range(2):
+        nisa.activation(
+            op=nl.copy,
+            data=t,
+            reduce_op=np.add,
+            reduce_res=acc,
+            reduce_cmd=nisa.reduce_cmd.reduce,
+        )
+    nl.store(out, value=acc)
+    return out
+
+
+def skip_oob_kernel(x):
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    nisa.dma_copy(dst=out, src=x, oob_mode=nisa.oob_mode.skip)
+    return out
+
+
+@pytest.mark.parametrize("kernel", [accumulate_kernel, skip_oob_kernel])
+def test_arguments_the_interpreter_does_not_model_raise(kernel):
+    # Accumulating across activations (reduce_cmd) and skipping out-of-bounds DMA lanes
+    # (oob_mode) would change the results; the interpreter says so instead of ignoring them.
+    tilelens.clear()
+    x = rng.standard_normal((128, 8)).astype(np.float32)
+    with pytest.raises(NotImplementedError):
+        tilelens.trace(client=Tracer(), frontend="nki")(kernel)[(1,)](x)

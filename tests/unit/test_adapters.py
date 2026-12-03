@@ -701,20 +701,36 @@ def test_triton_frontend_wraps_symbolic_concrete_fn():
 
 @pytest.mark.skipif(not HAS_NKI, reason="NKI extras not installed")
 def test_nki_load_store_adapters_align_with_clients():
-    """NKI adapters normalize masked load/store to (tensor, mask, keys)."""
-    src = object()
-    dst = object()
-    keys = object()
+    """NKI adapters normalize masked load/store to (tensor, mask, numpy keys), with the
+    keys the interpreter accesses the tensor with."""
+    from tilelens.core.simulation.nki import NDArray
+
+    src = NDArray(value=np.zeros((8, 4), dtype=np.float32))
+    dst = NDArray(value=np.zeros((8, 4), dtype=np.float32))
     mask = object()
     value = object()
+    rows = NDArray(value=np.arange(8)[:, None])
+    start = NDArray(value=np.array(1))  # e.g. nl.ds(start, 2) with a computed start
 
-    load_result = NKI_ADAPTERS[Load](src, keys, mask=mask)
-    assert load_result.args == (src, mask, keys)
+    load_result = NKI_ADAPTERS[Load](src, (rows, slice(start, 3)), mask=mask)
+    assert load_result.args[:2] == (src, mask)
+    got_rows, got_cols = load_result.args[2]
+    np.testing.assert_array_equal(got_rows, rows.data)
+    assert got_cols == slice(1, 3, None)
     assert load_result.kwargs == {}
 
-    store_result = NKI_ADAPTERS[Store](dst, keys, value, mask=mask)
-    assert store_result.args == (dst, mask, keys)
+    # A slice past the tensor keeps the tile's size, as in the interpreter.
+    store_result = NKI_ADAPTERS[Store](dst, (slice(4, 12), 0), value, mask=mask)
+    assert store_result.args[:2] == (dst, mask)
+    got_rows, got_col = store_result.args[2]
+    np.testing.assert_array_equal(got_rows, np.arange(4, 12))
+    assert got_col == 0
     assert store_result.kwargs == {}
+
+    # Without keys, the whole tensor; and the tensor named as kernels name it.
+    assert NKI_ADAPTERS[Load](src).args == (src, None, (slice(None), slice(None)))
+    assert NKI_ADAPTERS[Load](src=src).args == (src, None, (slice(None), slice(None)))
+    assert NKI_ADAPTERS[Store](dst=dst, value=value).args[0] is dst
 
 
 def test_patchop_uses_adapter_for_callbacks():
