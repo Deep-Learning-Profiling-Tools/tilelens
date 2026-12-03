@@ -12,7 +12,13 @@ except (
 import inspect
 import textwrap
 from ..frontend.nki_transform import transform_code
-from ..masked_load_store import masked_load, masked_store, tile_mask, tile_shape
+from ..masked_load_store import (
+    masked_load,
+    masked_store,
+    nki_broadcast_to,
+    tile_mask,
+    tile_shape,
+)
 
 
 def _value(x):
@@ -20,9 +26,32 @@ def _value(x):
     return x.data if isinstance(x, NDArray) else x
 
 
-def _axis(axis):
-    """NKI accepts a list of axes; numpy needs an int or a tuple."""
-    return tuple(axis) if isinstance(axis, list) else axis
+def _reduce_axes(axis, ndim):
+    """The sorted, non-negative axes of a reduction over an ``ndim``-D tile. NKI takes an
+    int or a list of axes; numpy needs an int or a tuple."""
+    if axis is None:
+        return tuple(range(ndim))
+    axes = [int(a) for a in (axis if isinstance(axis, (list, tuple)) else (axis,))]
+    for a in axes:
+        if not -ndim <= a < ndim:
+            raise ValueError(f"axis {a} is out of bounds for a {ndim}-D tile")
+    return tuple(sorted(a % ndim for a in axes))
+
+
+def resolve_access(tensor, keys):
+    """The tensor and keys of an NKI load or store. NKITransformer passes the keys of
+    `nl.load(x[k])` as `keys=k`; a call it does not rewrite (e.g. in a helper function
+    outside the kernel, or with the tensor in `**kwargs`) gets the NDArray that `x[k]`
+    made, which remembers `x` and `k`, or else accesses the whole tensor (`...`)."""
+    if keys is not None:
+        if isinstance(tensor, (list, tuple)):
+            # e.g. `nl.load(tensors[0])`: indexing a Python list of tensors
+            return tensor[keys], ...
+        return tensor, keys
+    parent = getattr(tensor, "_parent", None)
+    if parent is not None:
+        return parent, tensor._keys
+    return tensor, ...
 
 
 def _extreme(dtype, lowest):
@@ -54,6 +83,9 @@ class NDArray:
             val = kwargs["value"]
         self._data_ptr = None
         self.data = val
+        # set by __getitem__: the NDArray and keys this one was indexed from
+        self._parent = None
+        self._keys = None
 
     @property
     def shape(self):
@@ -108,8 +140,11 @@ class NDArray:
         new_keys = [k.data if isinstance(k, NDArray) else k for k in keys]
         sliced_value = self.data[tuple(new_keys)]
 
-        # Create a new NDArray with the sliced data
-        return NDArray(value=sliced_value, name=f"{self.name}_slice")
+        # Create a new NDArray with the sliced data; it remembers where it came from, so
+        # that a load or store of it accesses this NDArray (see resolve_access)
+        ret = NDArray(value=sliced_value, name=f"{self.name}_slice")
+        ret._parent, ret._keys = self, keys
+        return ret
 
     def __setitem__(self, keys, value):
         if not isinstance(keys, tuple):
@@ -275,11 +310,11 @@ class Builder:
 
     def load(self, src: NDArray, keys=None, *, mask=None, **kwargs):
         """Load array elements with masking for out-of-bounds errors."""
+        src, keys = resolve_access(src, keys)
         # Convert NDArray to numpy array
         ndarray = src.data
         mask_value = getattr(mask, "data", mask) if mask is not None else None
         dtype = kwargs.pop("dtype", None)
-        keys = full_keys(src) if keys is None else keys
 
         # Convert any NDArrays in keys to numpy arrays
         numpy_keys = self._convert_keys_to_numpy(keys)
@@ -293,27 +328,23 @@ class Builder:
             value=_cast(result, dtype), name=f"{src.name}_masked_load", **kwargs
         )
 
-    def store(
-        self, dst: NDArray, keys=None, value: NDArray = None, *, mask=None, **kwargs
-    ):
-        """Store array elements with masking for out-of-bounds errors."""
+    def store(self, dst: NDArray, value, *, keys=None, mask=None, **kwargs):
+        """Store array elements with masking for out-of-bounds errors. The signature
+        follows NKI's `store(dst, value, *, mask)`; NKITransformer adds `keys=`."""
+        dst, keys = resolve_access(dst, keys)
         # Convert NDArrays to numpy arrays
         ndarray = dst.data
         mask_value = getattr(mask, "data", mask) if mask is not None else None
-        keys = full_keys(dst) if keys is None else keys
 
         # Convert any NDArrays in keys to numpy arrays
         numpy_keys = self._convert_keys_to_numpy(keys)
 
         # NKI broadcasts the stored value and the mask to the tile shape
         tile_shape_ = tile_shape(ndarray, numpy_keys)
-        value_array = np.asarray(_value(value))
-        same_size = value_array.size == int(np.prod(tile_shape_))
-        if value_array.shape != tile_shape_ and same_size:
-            # e.g. a [P, 1] reduction stored into a 1-D slice
-            value_array = value_array.reshape(tile_shape_)
-        value_array = np.broadcast_to(value_array, tile_shape_).astype(ndarray.dtype)
-        mask_value = tile_mask(ndarray, numpy_keys, mask_value)
+        value_array = nki_broadcast_to(
+            _value(value), tile_shape_, what="nl.store: value"
+        ).astype(ndarray.dtype)
+        mask_value = tile_mask(ndarray, numpy_keys, mask_value, shape=tile_shape_)
 
         # Call the actual masked_store function
         masked_store(ndarray, numpy_keys, value_array, mask=mask_value)
@@ -323,9 +354,8 @@ class Builder:
     def load_transpose2d(
         self, src: NDArray, keys=None, *, mask=None, dtype=None, **kwargs
     ):
-        if keys is None:
-            keys = tuple(slice(None) for _ in range(src.data.ndim))
-        loaded = self.load(src, keys, mask=mask, **kwargs)
+        src, keys = resolve_access(src, keys)
+        loaded = self.load(src, keys=keys, mask=mask, **kwargs)
         value = loaded.data.astype(dtype) if dtype is not None else loaded.data
         return NDArray(value=value.T, name=f"{src.name}_load_transpose2d", **kwargs)
 
@@ -356,15 +386,32 @@ class Builder:
         initial=None,
         **kwargs,
     ):
+        if "keep_dims" in kwargs:
+            # NKI's reductions take `keepdims`, and NKI rejects `keep_dims`
+            raise TypeError(
+                f"{op_name}() got an unexpected keyword argument 'keep_dims'"
+            )
+        data = x.data
+        if data.ndim == 1:
+            data = data[:, None]  # as in NKI: a 1-D tile [P] is a [P, 1] tile
+        ndim = data.ndim
+        axes = _reduce_axes(axis, ndim)
+        if 0 in axes:
+            # as in NKI: axis 0 of a [P, ...] tile is its partition axis
+            raise ValueError(
+                f"{op_name}: reduction on the partition axis (axis 0) is not supported"
+            )
         reduce_kwargs = {}
         if mask is not None:
-            reduce_kwargs["where"] = np.asarray(_value(mask), dtype=bool)
+            reduce_kwargs["where"] = nki_broadcast_to(
+                np.asarray(_value(mask), dtype=bool), data.shape, what="mask"
+            )
             if initial is not None:
                 reduce_kwargs["initial"] = initial
-        value = np_func(x.data, axis=_axis(axis), keepdims=keepdims, **reduce_kwargs)
-        if not keepdims and np.ndim(value) == 1 and x.data.ndim >= 2:
+        value = np_func(data, axis=axes, keepdims=keepdims, **reduce_kwargs)
+        if not keepdims and axes == tuple(range(1, ndim)):
             # NKI keeps a free dimension: reducing all free axes of a [P, ...] tile gives [P, 1]
-            value = value[:, None]
+            value = np.reshape(value, (data.shape[0], 1))
         return NDArray(value=_cast(value, dtype), name=f"{x.name}_{op_name}", **kwargs)
 
     # Elementwise operator implementations
@@ -433,9 +480,7 @@ class Builder:
     def copy(self, x: NDArray, **kwargs):
         return self._unary_op(x, np.copy, "copy", **kwargs)
 
-    def sum(self, x: NDArray, *args, **kwargs):
-        axis = args[0] if args else kwargs.pop("axis", None)
-        kwargs.setdefault("keepdims", kwargs.pop("keep_dims", False))
+    def sum(self, x: NDArray, axis, **kwargs):
         return self._reduce(x, axis, np.sum, "sum", **kwargs)
 
     def max(self, x: NDArray, axis, **kwargs):
@@ -561,11 +606,6 @@ def nki_patch_lang(scope=None):
 def nki_unpatch_lang(scope=None):
     if scope is not None and hasattr(scope, "restore"):
         scope.restore()
-
-
-def full_keys(tensor):
-    """Keys of a whole-tensor access such as `nl.load(t)` or `nl.store(t, value=v)`."""
-    return tuple(slice(None) for _ in range(tensor.data.ndim))
 
 
 def _to_numpy(ret):

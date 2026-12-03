@@ -708,11 +708,12 @@ def test_nki_load_store_adapters_align_with_clients():
     mask = object()
     value = object()
 
-    load_result = NKI_ADAPTERS[Load](src, keys, mask=mask)
+    load_result = NKI_ADAPTERS[Load](src, keys=keys, mask=mask)
     assert load_result.args == (src, mask, keys)
     assert load_result.kwargs == {}
 
-    store_result = NKI_ADAPTERS[Store](dst, keys, value, mask=mask)
+    # NKI's `store(dst, value, *, mask)`, with the keys NKITransformer adds
+    store_result = NKI_ADAPTERS[Store](dst, value, keys=keys, mask=mask)
     assert store_result.args == (dst, mask, keys)
     assert store_result.kwargs == {}
 

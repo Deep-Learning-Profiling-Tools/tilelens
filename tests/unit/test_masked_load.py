@@ -1,6 +1,12 @@
 import numpy as np
 import pytest
-from tilelens.core.masked_load_store import masked_load, masked_store
+from tilelens.core.masked_load_store import (
+    masked_load,
+    masked_store,
+    nki_broadcast_to,
+    tile_mask,
+    tile_shape,
+)
 
 
 def print_op_details(
@@ -768,3 +774,98 @@ def test_masked_store_values_shape_mismatch():
     with pytest.raises(IndexError):
         masked_store(arr_copy, (slice(0, 3),), values, mask=mask)
     print("Success: Correctly raised IndexError\n")
+
+
+def _in_bounds_keys():
+    rows = np.arange(4)[:, None]
+    cols = np.arange(3)[None, :]
+    return [
+        (slice(None), slice(None)),
+        (slice(1, 3), slice(None, None, 2)),
+        (2, slice(None)),
+        (slice(None), 1),
+        (rows, cols),
+        (rows, slice(None)),
+        (slice(None), np.array([0, 2])),
+        (1, cols),
+        (rows, 1),
+        (None, slice(None), cols),
+        (Ellipsis,),
+        (Ellipsis, 1),
+        (slice(2, None),),
+        (np.array([[0, 1], [2, 3]]),),
+        # an Ellipsis separates advanced keys even when it expands to no dimension
+        (slice(None), 0, Ellipsis, np.array([1, 0, 1])),
+        # Builder turns list keys into tuples, which numpy indexes like arrays
+        (0, slice(None), (1, 0, 1)),
+    ]
+
+
+@pytest.mark.parametrize("keys", _in_bounds_keys())
+def test_tile_shape_matches_numpy_in_bounds(keys):
+    # tile_shape computes the shape from the keys alone; in bounds it is numpy's shape.
+    array = np.zeros((6, 5, 4))
+    assert tile_shape(array, keys) == array[keys].shape
+
+
+def test_tile_shape_keeps_declared_length_of_out_of_bounds_slices():
+    # As in NKI and masked_load's padded path: a[0:128] is a 128-row tile.
+    array = np.zeros((100, 4))
+    keys = (slice(0, 128), slice(None))
+    assert tile_shape(array, keys) == (128, 4)
+    mask = np.arange(128)[:, None] < 100
+    assert tile_mask(array, keys, mask).shape == (128, 4)
+    assert masked_load(array, keys, tile_mask(array, keys, mask)).shape == (128, 4)
+
+
+def test_tile_shape_with_out_of_bounds_integer_and_array_keys():
+    # An out-of-bounds row index next to an arange key (masked off by the caller).
+    array = np.zeros((3, 8))
+    cols = np.arange(8)[None, :]
+    assert tile_shape(array, (5, cols)) == (1, 8)
+    assert tile_shape(array, (np.arange(128)[:, None] + 100, cols)) == (128, 8)
+    # an integer key does not index the array, so it can be out of bounds
+    assert tile_shape(array, (5, slice(None))) == (8,)
+
+
+def test_tile_mask_uses_a_given_shape():
+    mask = np.ones((4, 1), dtype=bool)
+    assert tile_mask(None, None, mask, shape=(4, 3)).shape == (4, 3)
+    assert tile_mask(np.zeros((4, 3)), (slice(None), slice(None)), None) is None
+
+
+@pytest.mark.parametrize(
+    "shape, tile, fits",
+    [
+        ((8, 1), (8,), True),  # a [P, 1] reduction into a 1-D [P] tile
+        ((8,), (8, 1), True),
+        (
+            (8,),
+            (8, 4),
+            True,
+        ),  # a 1-D [P] array is [P, 1]: broadcast along the free axis
+        ((1, 4), (8, 4), True),
+        ((8, 4), (8, 4, 1), True),  # trailing size-1 free axes
+        ((), (8, 4), True),
+        ((1, 1), (), True),
+        ((4, 8), (8, 4), False),  # never reshaped
+        ((1, 8), (8,), False),
+        ((8, 4, 1), (8, 4), False),
+    ],
+)
+def test_nki_broadcast_to(shape, tile, fits):
+    array = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    if not fits:
+        with pytest.raises(ValueError, match="does not"):
+            nki_broadcast_to(array, tile)
+        return
+    result = nki_broadcast_to(array, tile)
+    assert result.shape == tile
+    if len(shape) == 1 and len(tile) == 2:
+        np.testing.assert_array_equal(result, np.broadcast_to(array[:, None], tile))
+
+
+def test_masked_load_without_mask_raises_index_error_out_of_bounds():
+    array = np.zeros((4, 3))
+    with pytest.raises(IndexError, match="out of bounds"):
+        masked_load(array, (np.arange(6)[:, None], np.arange(3)[None, :]))

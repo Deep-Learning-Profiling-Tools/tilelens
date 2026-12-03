@@ -13,7 +13,7 @@ from ...core.data import (
     Allocate,
 )
 from ...utils.traceback_utils import extract_user_frames
-from tilelens.core.masked_load_store import masked_load, tile_mask, tile_shape
+from tilelens.core.masked_load_store import masked_load, tile_mask
 import numpy as np
 
 
@@ -21,9 +21,10 @@ def _nki_offsets_and_mask(tensor, keys, mask):
     """Element offsets and mask of an NKI access ``tensor[keys]``. NKI masks broadcast
     to the tile shape, and an access without a mask touches every lane."""
     offsets = tensor.get_offsets().data
-    mask_data = tile_mask(offsets, keys, mask.data if mask is not None else None)
-    if mask_data is None:
-        mask_data = np.ones(tile_shape(offsets, keys), dtype=bool)
+    if mask is None:
+        offsets = masked_load(offsets, keys)
+        return offsets, np.ones(offsets.shape, dtype=bool)
+    mask_data = tile_mask(offsets, keys, getattr(mask, "data", mask))
     return masked_load(offsets, keys, mask=mask_data), mask_data
 
 
