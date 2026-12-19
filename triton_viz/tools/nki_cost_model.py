@@ -1904,6 +1904,72 @@ class FusedReductionReadout:
         return cls(float(value['readout_ns']))
 
 
+VECTOR_REDUCE_LAW_MAX_RATIO = 1.05  # largest TENSOR_REDUCE / TENSOR_TENSOR time (either way) a probe point may show
+
+
+@dataclass(frozen=True)
+class VectorReduceLaw:
+    """Opt-in: price a VectorE ``tensor_reduce`` at the compute calibration's float32 two-input row, whatever its input dtype.
+
+    Observed on Trainium2 with the instruction probe of the harness repository (scripts/trn2/instruction_probe.py): a
+    TENSOR_REDUCE of a [128, n] tile, fp32 or bf16, takes as long as an fp32 TENSOR_TENSOR of the same shape (n = 256..4096),
+    about twice a one-input fp32 TENSOR_SCALAR, so the one-input Level-B price made reductions about half as expensive as
+    measured. On Inferentia2 the one-input price matched; the law carries its device and is refused for any other part.
+    Calibrated structured lowerings (events with ``lowering_expansion``) keep their fitted price.
+    """
+    max_ratio: float
+
+    @classmethod
+    def from_json(cls, path):
+        value = json.loads(Path(path).read_text()); points = (value.get('evidence') or {}).get('points')
+        if (value.get('law') != 'vector_reduce_two_input_rate' or value.get('device') != law_device()
+                or not isinstance(points, list) or not points
+                or not {'float32', 'bfloat16'} <= {p.get('dtype') for p in points if isinstance(p, dict)}):
+            raise ValueError('invalid vector reduce law artifact')
+        worst = 1.0
+        for point in points:
+            r, t = point.get('reduce_ns'), point.get('tensor_tensor_ns')
+            if type(r) not in (int, float) or type(t) not in (int, float) or not (math.isfinite(r) and math.isfinite(t) and r > 0 and t > 0):
+                raise ValueError('invalid vector reduce law artifact')
+            worst = max(worst, r / t, t / r)
+        if worst > VECTOR_REDUCE_LAW_MAX_RATIO:
+            raise ValueError(f'vector reduce law: a probe point has TENSOR_REDUCE and TENSOR_TENSOR {worst:.3f}x apart')
+        return cls(worst)
+
+
+def _item_bytes(dtype) -> int:
+    d = str(dtype or "float32").lower()
+    if "64" in d:
+        return 8
+    if "16" in d:
+        return 2
+    if "8" in d:
+        return 1
+    return 4
+
+
+def _per_partition_input_elements(event) -> list[float] | None:
+    """Elements per partition each recorded tile input reads (from its byte runs; the allocation shape when no runs are
+    recorded), in input order, or None when the inputs are not recorded."""
+    allocations = event.get("input_allocations")
+    if not isinstance(allocations, list) or not allocations:
+        return None
+    runs = {r.get("storage"): r.get("runs") for r in (event.get("input_range_lists") or []) if isinstance(r, dict)}
+    out = []
+    for allocation in allocations:
+        if not isinstance(allocation, dict) or not allocation.get("shape"):
+            return None
+        shape = [int(x) for x in allocation["shape"]]
+        partitions = max(1, shape[0])
+        recorded = runs.get(allocation.get("storage"))
+        if recorded:
+            nbytes = sum(int(end) - int(start) for start, end in recorded)
+            out.append(nbytes / _item_bytes(allocation.get("dtype")) / partitions)
+        else:
+            out.append(float(math.prod(shape[1:])))
+    return out
+
+
 @dataclass
 class CostModel:
     """Placeholder analytical cost model (units: nanoseconds).
@@ -1935,6 +2001,16 @@ class CostModel:
     initializer_calibration: InitializerCalibration | None = None
     observed_memset_law: ObservedMemsetLaw | None = None  # opt-in, see ObservedMemsetLaw
     fused_reduction_readout: FusedReductionReadout | None = None  # opt-in, see FusedReductionReadout
+    # Opt-in pricing corrections from the Trn2 audit of the harness's BM-S13-trn2 v1 runs (NkiAgentOptimization
+    # docs/TRN2_PORT_20261219.md section 9); off by default, so earlier results price byte-identically.
+    # A [P,1] tile operand (activation bias/scale, tensor_scalar operand) is read once per partition, not streamed.
+    per_partition_operands_not_streams: bool = False
+    # A VectorE SBUF->SBUF copy costs a one-input compute instruction of the copied view, not an on-chip transfer.
+    sbuf_copy_compute_rate: bool = False
+    # A tensor_tensor (op "binary", which records no dtype) whose tiles are all bfloat16 is priced at the bfloat16 row,
+    # not the float32 default.
+    binary_dtype_from_allocations: bool = False
+    vector_reduce_law: VectorReduceLaw | None = None  # opt-in, see VectorReduceLaw
     # Experimental what-if only: do not interpret as a compiler prediction.
     full_overwrite_version_scenario: bool = False
     # Opt-in consumer-visible instruction latency (dependent chains); None keeps the
@@ -2181,9 +2257,47 @@ class CostModel:
         free_dim = self.compute_free_dim(event)
         if free_dim is None:
             return duration
-        latency = self.instruction_latency.latency_ns(
-            engine, _compute_value_dtype(event), _input_stream_count(event), free_dim)
+        latency = self.instruction_latency.latency_ns(engine, *self.compute_price_key(event), free_dim)
         return duration if latency is None else max(duration, latency)
+
+    def compute_price_key(self, event: dict[str, Any]) -> tuple[str, int]:
+        """(dtype, input streams) of a compute event's Level-B price: ``_compute_value_dtype`` and ``_input_stream_count``
+        unless an opt-in correction applies. Calibrated structured lowerings (``lowering_expansion``) keep the key they were
+        fitted with."""
+        dtype = _compute_value_dtype(event)
+        if "lowering_expansion" not in event:
+            if self.binary_dtype_from_allocations and event.get("op") == "binary" and not event.get("output_dtype"):
+                tiles = {str(a.get("dtype")) for key in ("input_allocations", "output_allocations")
+                         for a in (event.get(key) or []) if isinstance(a, dict)}
+                if tiles == {"bfloat16"}:
+                    dtype = "bfloat16"
+            if (self.vector_reduce_law is not None and event.get("op") == "reduce_sum"
+                    and _canonical_engine(event.get("engine", ""), "reduce_sum") == ENGINE_VECTOR):
+                return "float32", 2
+            if self.per_partition_operands_not_streams and event.get("input_stream_count") is None:
+                reads = _per_partition_input_elements(event)
+                if reads:
+                    return dtype, 2 if sum(1 for n in reads if n > 1) >= 2 else 1
+        return dtype, _input_stream_count(event)
+
+    def _sbuf_copy_compute_ns(self, event: dict[str, Any]) -> float | None:
+        """One-input VectorE compute price of an SBUF->SBUF copy's view (``sbuf_copy_compute_rate``), or None."""
+        def first_dtype(key):
+            allocations = event.get(key) or []
+            return allocations[0].get("dtype") if allocations and isinstance(allocations[0], dict) else None
+        source, destination = first_dtype("input_allocations"), first_dtype("output_allocations")
+        if source is None or destination is None:
+            return None
+        # The transfer's bytes are those it writes, so its elements per partition are counted in the destination dtype.
+        free = int(event.get("free_bytes_per_partition") or 0) // _item_bytes(destination)
+        if free <= 0:
+            return None
+        # Trn2 probe: a copy runs at the one-input rate of its wider side (fp32<->uint32, fp32->bf16 and bf16->uint32 at the
+        # fp32 rate, bf16->bf16 at the bf16 rate).
+        widest = max(_item_bytes(source), _item_bytes(destination))
+        calibrated = "bfloat16" if widest == 2 else "float32"
+        return self.compute_calibration.instruction_ns(
+            ENGINE_VECTOR, calibrated, 1, free, strict_dtype=self.strict_calibration)
 
     def cost_ns(self, event: dict[str, Any]) -> float:
         """Return the estimated duration in ns for one trace event."""
@@ -2235,8 +2349,7 @@ class CostModel:
             # this engine). Default expansion is 1 (one source op -> one
             # instruction) until a richer expansion table is supplied.
             if free_dim is not None and self.compute_calibration is not None:
-                dtype = _compute_value_dtype(event)
-                streams = _input_stream_count(event)
+                dtype, streams = self.compute_price_key(event)
                 per_instr = self.compute_calibration.instruction_ns(
                     engine,
                     dtype,
@@ -2266,6 +2379,12 @@ class CostModel:
             nbytes = int(event.get("bytes", 0))
             if engine == ENGINE_DMA:
                 return self._dma_cost_ns(event, nbytes)
+            if (self.sbuf_copy_compute_rate and engine == ENGINE_VECTOR and self.compute_calibration is not None
+                    and "lowering_expansion" not in event
+                    and str(event.get("mem_src", "")).lower() == "sbuf" and str(event.get("mem_dst", "")).lower() == "sbuf"):
+                priced = self._sbuf_copy_compute_ns(event)
+                if priced is not None:
+                    return priced
             if self.onchip_transfer_calibration is not None:
                 item_bytes = int(event.get("item_bytes") or 0)
                 if item_bytes <= 0:
