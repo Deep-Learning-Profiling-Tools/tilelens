@@ -61,3 +61,23 @@ def test_compute_fit_excludes_minority_lowering_branch_and_reports_it(tmp_path):
     assert fitted[0]["excluded_branch_points"] == 1
     assert fitted[0]["startup_ns"] == pytest.approx(50)
     assert fitted[0]["ns_per_free_elem"] == pytest.approx(0.5)
+
+
+def test_logical_instruction_count_ignores_varying_bookkeeping_counts(tmp_path):
+    path = tmp_path / "microbench.csv"
+    rows = []
+    for free_dim, profiled in ((128, 66), (512, 71), (2048, 59)):
+        row = _row("engine_lowering_sweep", free_dim, profiled, 16 * (200 + 0.5 * free_dim))
+        row["work.logical_instructions"] = 16
+        rows.append(row)
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+    assert fit_rows(path, {"engine_lowering_sweep"}) == []  # no two points share a profiled count
+    fitted = fit_rows(path, {"engine_lowering_sweep"}, "logical")
+    assert len(fitted) == 1 and fitted[0]["points"] == 3 and fitted[0]["excluded_branch_points"] == 0
+    assert fitted[0]["instruction_count_min"] == 16 and fitted[0]["instruction_count_source"] == "logical"
+    assert fitted[0]["startup_ns"] == pytest.approx(200)
+    assert fitted[0]["ns_per_free_elem"] == pytest.approx(0.5)

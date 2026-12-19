@@ -166,3 +166,50 @@ def test_revisit_fit_is_explicit_and_never_enabled_by_default(tmp_path, monkeypa
 def test_revisit_flag_is_fit_only(stage, tmp_path):
     with pytest.raises(SystemExit):
         main([stage, "--root", str(tmp_path), "--dry-run", "--bf16-revisit-term"])
+
+
+def test_logical_count_and_accepted_gate_are_explicit(tmp_path, monkeypatch):
+    from triton_viz.tools import nki_cost_model_pipeline as pipeline
+
+    calls = []
+    monkeypatch.setattr(pipeline, "_run", lambda args, dry_run, **kw: calls.append((args, kw)) or 0)
+    pipeline.fit(tmp_path, True)
+    assert not any("--instruction-count" in args or kw for args, kw in calls)
+    calls.clear()
+    assert pipeline.main(["fit", "--root", str(tmp_path), "--dry-run", "--logical-instruction-count",
+                          "--allow-failed-gate", "dma_elapsed"]) == 0
+    compute = [args for args, _ in calls if args[2].endswith("fit_compute_calibration")]
+    assert compute[0][-2:] == ["--instruction-count", "logical"]
+    assert [kw for args, kw in calls if kw] == [{"check": False}]
+    assert [args for args, kw in calls if kw][0][2] == "triton_viz.tools.nki_fit_dma_elapsed"
+    with pytest.raises(SystemExit):
+        main(["fit", "--root", str(tmp_path), "--dry-run", "--allow-failed-gate", "tensor_source_geometry"])
+    with pytest.raises(SystemExit):
+        main(["evaluate", "--root", str(tmp_path), "--dry-run", "--logical-instruction-count"])
+
+
+def test_accepted_failed_gate_is_recorded_only_with_its_report(tmp_path, monkeypatch):
+    from triton_viz.tools import nki_cost_model_pipeline as pipeline
+
+    calibration = tmp_path / "calibration"
+
+    def fake_run(args, dry_run, **kw):
+        if args[2] == "triton_viz.tools.nki_fit_dma_elapsed":
+            (calibration / "dma_elapsed_strict_cv_v1.json").write_text(json.dumps(
+                {"passed": False, "metric": "NC-p50 MAPE", "mean_nc_mape_pct": 28.2, "gate_pct": 20.0}))
+            (calibration / "dma_elapsed_frozen_v1.csv").write_text("ns_per_descriptor\n3.8\n")
+            return 1
+        return 0
+
+    def fake_manifest(calibration_dir, **kwargs):
+        (calibration_dir / "model_manifest.json").write_text(json.dumps({"schema": "x"}))
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    monkeypatch.setattr(pipeline, "write_model_manifest", fake_manifest)
+    monkeypatch.setattr(pipeline, "_microbench_source_manifests", lambda root: [])
+    for name in ("controls_p1", "controls_p16", "controls_p128"):
+        (tmp_path / name).mkdir()
+    pipeline.fit(tmp_path, False, allowed_failed_gates=("dma_elapsed",))
+    manifest = json.loads((calibration / "model_manifest.json").read_text())
+    assert manifest["accepted_failed_gates"] == [{"gate": "dma_elapsed", "cv_output": "dma_elapsed_strict_cv_v1.json",
+                                                   "metric": "NC-p50 MAPE", "value_pct": 28.2, "gate_pct": 20.0}]

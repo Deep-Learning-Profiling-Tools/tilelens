@@ -40,11 +40,17 @@ TOOL_MODULES = {
 }
 
 
-def _run(args: list[str], dry_run: bool) -> None:
+def _run(args: list[str], dry_run: bool, *, check: bool = True) -> int:
     print("+", " ".join(args), flush=True)
     _validate_command_contract(args)
     if not dry_run:
-        subprocess.run(args, check=True)
+        return subprocess.run(args, check=check).returncode
+    return 0
+
+
+# Gates a fit may be told to accept when they fail (``--allow-failed-gate``): the fitter must still have
+# written its frozen output and its CV report, and the failure is recorded in model_manifest.json.
+ACCEPTABLE_FAILED_GATES = ("dma_elapsed",)
 
 
 def _module(name: str, *args: object) -> list[str]:
@@ -333,7 +339,12 @@ def _microbench_source_manifests(root: Path) -> list[Path]:
     return manifests
 
 
-def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False) -> None:
+def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False,
+        logical_instruction_count: bool = False, allowed_failed_gates: tuple[str, ...] = ()) -> None:
+    unknown = sorted(set(allowed_failed_gates) - set(ACCEPTABLE_FAILED_GATES))
+    if unknown:
+        raise ValueError(f"Unknown gates: {unknown}")
+    accepted_failures: list[dict] = []
     calibration = root / "calibration"
     calibration.mkdir(parents=True, exist_ok=True)
     canonical = calibration / "microbench.csv"
@@ -512,8 +523,11 @@ def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False) -> None:
         dry_run,
     )
     dma_elapsed = calibration / "dma_elapsed_frozen_v1.csv"
-    _run(
-        _module(
+    dma_elapsed_cv = calibration / "dma_elapsed_strict_cv_v1.json"
+    for stale in (dma_elapsed, dma_elapsed_cv):
+        if not dry_run and "dma_elapsed" in allowed_failed_gates and stale.exists():
+            stale.unlink()
+    dma_elapsed_command = _module(
             "triton_viz.tools.nki_fit_dma_elapsed",
             root / "microbench" / "dma_strided_store_surface" / "results.jsonl",
             "--artifact-role",
@@ -523,12 +537,27 @@ def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False) -> None:
             "--max-mean-mape",
             20,
             "--cv-output",
-            calibration / "dma_elapsed_strict_cv_v1.json",
+            dma_elapsed_cv,
             "--output",
             dma_elapsed,
-        ),
-        dry_run,
+        )
+    returncode = (
+        _run(dma_elapsed_command, dry_run, check=False)
+        if "dma_elapsed" in allowed_failed_gates
+        else _run(dma_elapsed_command, dry_run)
     )
+    if returncode and not dry_run:
+        report = json.loads(dma_elapsed_cv.read_text(encoding="utf-8")) if dma_elapsed_cv.is_file() else None
+        if report is None or report.get("passed") is not False or not dma_elapsed.is_file():
+            raise RuntimeError("DMA elapsed fit failed without a CV report and frozen output")
+        accepted_failures.append({
+            "gate": "dma_elapsed",
+            "cv_output": dma_elapsed_cv.name,
+            "metric": report.get("metric"),
+            "value_pct": report.get("mean_nc_mape_pct"),
+            "gate_pct": report.get("gate_pct"),
+        })
+        print(f"ACCEPTED FAILED GATE dma_elapsed: {report.get('mean_nc_mape_pct')} > {report.get('gate_pct')}", flush=True)
     compute = calibration / "compute.csv"
     _run(
         _module(
@@ -536,6 +565,7 @@ def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False) -> None:
             canonical,
             "--output",
             compute,
+            *(["--instruction-count", "logical"] if logical_instruction_count else []),
         ),
         dry_run,
     )
@@ -648,6 +678,11 @@ def fit(root: Path, dry_run: bool, *, bf16_revisit_term: bool = False) -> None:
             split_file=FORMAL_SPLITS,
             payload_definition="raw_engine_active_no_runtime_baseline",
         )
+        if accepted_failures:
+            manifest_path = calibration / "model_manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["accepted_failed_gates"] = accepted_failures
+            manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _replay_args(root: Path, holdout: Path, output: Path, dtype: str) -> list[str]:
@@ -1130,13 +1165,25 @@ def main(argv=None) -> int:
                              "--replay-arg=--structure-schedule=capacity+completion")
     parser.add_argument("--bf16-revisit-term", action="store_true",
                         help="Fit only: opt into the experimental BF16 Tensor geometry model.")
+    parser.add_argument("--allow-failed-gate", action="append", default=[], choices=ACCEPTABLE_FAILED_GATES,
+                        help="Fit only: continue when this gate fails; its CV report must exist and the failure is "
+                             "recorded as accepted_failed_gates in model_manifest.json.")
+    parser.add_argument("--logical-instruction-count", action="store_true",
+                        help="Fit only: Level-B per-instruction cost from the microbenchmarks' declared logical "
+                             "instructions instead of the profiler's engine instruction count (Trn2).")
     args = parser.parse_args(argv)
     if args.bf16_revisit_term and args.stage != "fit":
         parser.error("--bf16-revisit-term is only valid for fit")
+    if args.logical_instruction_count and args.stage != "fit":
+        parser.error("--logical-instruction-count is only valid for fit")
+    if args.allow_failed_gate and args.stage != "fit":
+        parser.error("--allow-failed-gate is only valid for fit")
     if args.stage == "collect":
         collect(args.root.resolve(), args.tilebench_dir.resolve(), args.dry_run)
     elif args.stage == "fit":
-        fit(args.root.resolve(), args.dry_run, bf16_revisit_term=args.bf16_revisit_term)
+        fit(args.root.resolve(), args.dry_run, bf16_revisit_term=args.bf16_revisit_term,
+            logical_instruction_count=args.logical_instruction_count,
+            allowed_failed_gates=tuple(args.allow_failed_gate))
     else:
         evaluate(args.root.resolve(), args.dry_run,
                  args.instruction_latency_csv.resolve() if args.instruction_latency_csv else None,

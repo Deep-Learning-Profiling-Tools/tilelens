@@ -30,6 +30,20 @@ from typing import Any
 
 from triton_viz.tools.nki_features import AccessPattern, ComputeRegion
 
+# Device whose measurements an observed-instruction law must come from. NKI_SIM_TARGET names the part being
+# simulated: unset or "trn1" is Inferentia2/NeuronCore-v2 (every frozen law of this repository), "trn2" is
+# Trainium2/NeuronCore-v3, whose laws are fitted separately from Trn2 profiles.
+_LAW_DEVICES = {"trn1": "inf2-trn1", "trn2": "trn2"}
+
+
+def law_device() -> str:
+    import os
+
+    target = os.environ.get("NKI_SIM_TARGET", "trn1")
+    if target not in _LAW_DEVICES:
+        raise ValueError(f"unsupported NKI_SIM_TARGET {target!r}")
+    return _LAW_DEVICES[target]
+
 # ---------------------------------------------------------------------------
 # Engine model
 # ---------------------------------------------------------------------------
@@ -1810,6 +1824,10 @@ class InitializerCalibration:
         return value_ns
 
 
+MEMSET_ONE_ELEMENT_MAX_OVERESTIMATE_NS = 20.0
+MEMSET_ONE_ELEMENT_MAX_UNDERESTIMATE_NS = 5.0
+
+
 @dataclass(frozen=True)
 class ObservedMemsetLaw:
     """Opt-in: duration of compiler-selected Vector MEMSET instructions, base + per_element * F.
@@ -1830,7 +1848,7 @@ class ObservedMemsetLaw:
     def from_json(cls, path):
         value = json.loads(Path(path).read_text())
         law, adm, ev = value.get('law') or {}, value.get('admitted') or {}, value.get('evidence') or {}
-        if (value.get('schema') != 'nki-observed-memset-law-v1' or value.get('device') != 'inf2-trn1' or value.get('engine') != 'vector' or
+        if (value.get('schema') != 'nki-observed-memset-law-v1' or value.get('device') != law_device() or value.get('engine') != 'vector' or
                 adm.get('dtypes_in_isa') != ['fp32'] or ev.get('engines') != {'Vector': ev.get('memset_instructions')} or
                 not isinstance(ev.get('memset_instructions'), int) or ev['memset_instructions'] < 1000 or
                 ev.get('max_rel_residual', 1.0) > 0.02):
@@ -1838,6 +1856,14 @@ class ObservedMemsetLaw:
         for key in ('base_ns', 'per_element_ns'):
             if type(law.get(key)) not in (int, float) or not math.isfinite(law[key]) or law[key] < 0:
                 raise ValueError('invalid observed MEMSET law coefficient')
+        # Trn2: a one-element MEMSET takes 77-94 ns (a faster group right after some Vector instructions), which the 2% residual bound
+        # cannot hold; the Trn2 law admits one element only with recorded absolute bounds of the line against every observation.
+        if value['device'] == 'trn2' and int(adm['free_min']) < int(ev.get('line_fit_sizes', [32])[0]):
+            one = ev.get('one_element_modes')
+            bounds = [one.get(k) if isinstance(one, dict) else None for k in ('max_overestimate_ns', 'max_underestimate_ns')]
+            if (int(adm['free_min']) != 1 or any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in bounds) or
+                    bounds[0] > MEMSET_ONE_ELEMENT_MAX_OVERESTIMATE_NS or bounds[1] > MEMSET_ONE_ELEMENT_MAX_UNDERESTIMATE_NS):
+                raise ValueError('invalid observed MEMSET law artifact: one element on trn2 needs bounded one_element_modes evidence')
         return cls(float(law['base_ns']), float(law['per_element_ns']), int(adm['free_min']), int(adm['free_max']),
                    int(adm.get('max_channels', 128)))
 
@@ -1870,7 +1896,7 @@ class FusedReductionReadout:
     @classmethod
     def from_json(cls, path):
         value = json.loads(Path(path).read_text()); ev = value.get('evidence') or {}
-        if (value.get('schema') != 'nki-observed-fused-reduction-readout-v1' or value.get('engine') != 'scalar' or
+        if (value.get('schema') != 'nki-observed-fused-reduction-readout-v1' or value.get('device') != law_device() or value.get('engine') != 'scalar' or
                 ev.get('engines') != {'Scalar': ev.get('readout_instructions')} or not isinstance(ev.get('readout_instructions'), int) or
                 ev['readout_instructions'] < 1000 or type(value.get('readout_ns')) not in (int, float) or
                 not math.isfinite(value['readout_ns']) or not 0 < value['readout_ns'] < 1000):
@@ -2291,7 +2317,10 @@ class SimulationResult:
         return {
             "predicted_latency_ns": round(self.predicted_latency_ns, 3),
             "engine_busy_ns": {k: round(v, 3) for k, v in self.engine_busy_ns.items()},
-            "components_ns": {k: round(v, 3) for k, v in self.components_ns.items()},
+            "components_ns": {
+                k: round(v, 3) if isinstance(v, (int, float)) else v
+                for k, v in self.components_ns.items()
+            },
             "engine_utilization": {
                 k: (
                     round(v / self.predicted_latency_ns, 4)

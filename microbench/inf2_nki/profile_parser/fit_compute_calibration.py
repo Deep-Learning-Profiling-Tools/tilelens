@@ -1,4 +1,11 @@
-"""Fit Level-B per-instruction engine cost from an exported microbench CSV."""
+"""Fit Level-B per-instruction engine cost from an exported microbench CSV.
+
+By default the instruction count of a point is the profiler's engine instruction count. With
+``--instruction-count logical`` it is the microbenchmark's declared ``work.logical_instructions``
+(the number of source operations it issues). Use that on Trn2: the Explorer of aws-neuronx-tools 2.34
+counts 40-60 sequencer bookkeeping rows (semaphores, drains) per engine, and that number varies by
+shape, while each logical operation lowers to exactly one compute instruction of the target engine.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +33,9 @@ FIELDS = [
 ]
 
 
-def fit_rows(path: Path, run_ids: set[str] | None = None) -> list[dict]:
+def fit_rows(path: Path, run_ids: set[str] | None = None, instruction_count: str = "profile") -> list[dict]:
+    if instruction_count not in ("profile", "logical"):
+        raise ValueError(f"unknown instruction count source: {instruction_count}")
     groups: dict[tuple[str, str, int], list[tuple[int, float, int]]] = defaultdict(list)
     with path.open(encoding="utf-8", newline="") as file:
         for row in csv.DictReader(file):
@@ -46,7 +55,10 @@ def fit_rows(path: Path, run_ids: set[str] | None = None) -> list[dict]:
             try:
                 streams = int(float(row.get("work.input_stream_count") or 1))
                 active_ns = float(row[f"profile.{engine}_engine_active_time"]) * 1e9
-                count = int(float(row[f"profile.{engine}_engine_instruction_count"]))
+                count = int(float(
+                    row["work.logical_instructions"] if instruction_count == "logical"
+                    else row[f"profile.{engine}_engine_instruction_count"]
+                ))
             except (KeyError, TypeError, ValueError):
                 continue
             if free > 0 and active_ns > 0 and count > 0:
@@ -114,6 +126,7 @@ def fit_rows(path: Path, run_ids: set[str] | None = None) -> list[dict]:
                 "excluded_branch_points": len(points) - len(fit_points),
                 "run_ids": ";".join(sorted(run_ids)) if run_ids else "all",
                 "source": str(path),
+                **({"instruction_count_source": "logical"} if instruction_count == "logical" else {}),
             }
         )
     return output
@@ -129,13 +142,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Calibration run ID to include; repeat for multiple intentional inputs.",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--instruction-count", choices=("profile", "logical"), default="profile",
+                        help="Divide engine active time by the profiler's engine instruction count (default) "
+                             "or by the microbenchmark's declared logical instructions (Trn2).")
     args = parser.parse_args(argv)
-    rows = fit_rows(args.csv, set(args.run_id or ["engine_lowering_sweep"]))
+    rows = fit_rows(args.csv, set(args.run_id or ["engine_lowering_sweep"]), args.instruction_count)
     if not rows:
         raise SystemExit("No stable instruction-count compute groups found")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=FIELDS)
+        writer = csv.DictWriter(
+            file, fieldnames=FIELDS + (["instruction_count_source"] if args.instruction_count == "logical" else []))
         writer.writeheader()
         writer.writerows(rows)
     print(f"Wrote {len(rows)} compute calibration rows to {args.output}")
