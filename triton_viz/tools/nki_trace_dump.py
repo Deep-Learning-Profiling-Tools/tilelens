@@ -144,6 +144,21 @@ def _item_bytes(
     return max(1, int(nbytes // max(1, active.size)))
 
 
+
+def _sorted_unique(values: Any) -> np.ndarray:
+    """Exactly ``np.unique`` of int64 offsets, without the hash pass for already sorted input."""
+    flat = np.asarray(values).astype(np.int64, copy=False).reshape(-1)
+    if flat.size < 2:
+        return np.unique(flat)
+    if bool((flat[1:] > flat[:-1]).all()):
+        return flat.copy()
+    ordered = np.sort(flat)
+    keep = np.empty(ordered.size, dtype=bool)
+    keep[0] = True
+    np.not_equal(ordered[1:], ordered[:-1], out=keep[1:])
+    return ordered[keep]
+
+
 def _byte_ranges(
     offsets: Any,
     nbytes: int,
@@ -155,7 +170,7 @@ def _byte_ranges(
     if not active.size:
         return []
     width = _item_bytes(offsets, nbytes, masks, item_bytes)
-    ordered = np.unique(active.astype(np.int64, copy=False))
+    ordered = _sorted_unique(active)
     if ordered.size == 1:
         value = int(ordered[0])
         return [[value, value + width]]
