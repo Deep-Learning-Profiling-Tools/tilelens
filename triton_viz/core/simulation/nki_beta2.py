@@ -670,25 +670,31 @@ def _same_region(mask: ArrayLike, root: NDArray, view: NDArray) -> ArrayLike:
     return np.lib.stride_tricks.as_strided(mask.reshape(-1)[offset // item:], view.data.shape, tuple(step // item for step in steps))
 
 
-def _reset_psum_banks(root: NDArray, dst: NDArray) -> None:
-    """accumulate=False clears every 2 KB PSUM bank it touches, not only the destination slice.
-
-    Measured on Trn2 (2026-12-22): two products reset one by one in slices of 128 or 256 fp32 elements of one bank give wrong sums; in
-    slices of 512, in separate tiles, or with accumulate=None they are right."""
-    if root.data.ndim < 2 or not root.data.flags.c_contiguous:
-        return
+def _psum_masks(root: NDArray) -> tuple[np.ndarray, np.ndarray]:
+    """Per element of a PSUM tile: written by a product; and restarted, so that the next accumulated product starts from zero."""
     if getattr(root, "_nki_psum_written", None) is None:
         root._nki_psum_written = np.zeros(root.data.shape, dtype=bool)
+        root._nki_psum_restarted = np.zeros(root.data.shape, dtype=bool)
+    return root._nki_psum_written, root._nki_psum_restarted
+
+
+def _start_psum_sum(root: NDArray, dst: NDArray) -> None:
+    """accumulate=False starts new sums in every 2 KB PSUM bank it touches, not only in the destination slice.
+
+    Measured on Trn2 (2026-12-22) by fitting what nine orders of products into two slices of a bank add up to: the other slice keeps its data
+    and can still be read, but the next product accumulated into it replaces them. Slices that fill their banks do not affect each other."""
+    if root.data.ndim < 2 or not root.data.flags.c_contiguous:
+        return
+    written, restarted = _psum_masks(root)
     touched = np.zeros(root.data.shape, dtype=bool)
     _same_region(touched, root, dst)[...] = True
     bank = max(1, 2048 // root.data.itemsize)
-    lanes, values = touched.reshape(touched.shape[0], -1), root.data.reshape(root.data.shape[0], -1)
-    written = root._nki_psum_written.reshape(touched.shape[0], -1)
+    lanes, fresh = touched.reshape(touched.shape[0], -1), restarted.reshape(touched.shape[0], -1)
     for start in range(0, lanes.shape[1], bank):
-        if lanes[:, start:start + bank].any() and not lanes[:, start:start + bank].all():
-            values[:, start:start + bank] = 0
-            written[:, start:start + bank] = False
-    _same_region(root._nki_psum_written, root, dst)[...] = True
+        if lanes[:, start:start + bank].any():
+            fresh[:, start:start + bank] = True
+    _same_region(restarted, root, dst)[...] = False
+    _same_region(written, root, dst)[...] = True
 
 
 def nc_matmul(
@@ -801,13 +807,19 @@ def nc_matmul(
     while isinstance(root._parent, NDArray):
         root = root._parent
     if accumulate is True and not getattr(root, '_nki_psum_fully_initialized', False):
-        written = getattr(root, '_nki_psum_written', None)
-        if written is None or not _same_region(written, root, dst).all():
+        written, restarted = _psum_masks(root)
+        if not _same_region(written, root, dst).all():  # the SDK asks for accumulate=False first, also where a restarted bank would forgive it
             raise RuntimeError(_ERR_UNDEFINED_USE + ': complete PSUM initialization is not known')
     if accumulate is False:
-        _reset_psum_banks(root, dst)
+        _start_psum_sum(root, dst)
     result = _cast_value((stationary_value.T @ moving_value.reshape(moving_par, moving_free)).reshape(dst.shape), dst.dtype)
     value = result if accumulate is False else np.asarray(dst.data) + result
+    restarted = getattr(root, '_nki_psum_restarted', None)
+    if accumulate is True and restarted is not None:
+        fresh = _same_region(restarted, root, dst)
+        value = np.where(fresh, result, value)
+        fresh[...] = False
+        _same_region(root._nki_psum_written, root, dst)[...] = True
     stored = _store(dst, value)
     stored._nki_matmul_accumulate = accumulate
     return stored

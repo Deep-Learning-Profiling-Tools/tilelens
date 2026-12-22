@@ -2082,27 +2082,48 @@ def test_ndarray_sbuf_psum_partition_index_is_rejected(buffer):
     assert np.array_equal(tensor[:, 0].data, tensor.data[:, 0])
 
 
-def _psum_products(free, slices):
+def _psum_products(free, order):
+    """Two slices of `free` columns and two products per slice, in the given order of (k, slice, accumulate): the coefficient of every product
+    in every slice, None where the interpreter finds the use undefined."""
     rng = np.random.default_rng(0)
-    a, w = rng.normal(size=(2, 128, 128)).astype(np.float32), rng.normal(size=(2, 128, free)).astype(np.float32)
-    psum = nl.ndarray((128, slices, free), dtype=nl.float32, buffer=nl.psum)
-    tiles = [[nl.ndarray((128, n), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)] for n in (128, free)]
+    a, w = rng.normal(size=(2, 2, 128, 128)).astype(np.float32), rng.normal(size=(2, 128, free)).astype(np.float32)
+    psum = nl.ndarray((128, 2, free), dtype=nl.float32, buffer=nl.psum)
+    at = {(k, m): nl.ndarray((128, 128), dtype=nl.float32, buffer=nl.sbuf) for k in range(2) for m in range(2)}
+    wt = [nl.ndarray((128, free), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
     for k in range(2):
-        nisa.dma_copy(dst=tiles[0][k], src=_nd(a[k]))
-        nisa.dma_copy(dst=tiles[1][k], src=_nd(w[k]))
-    for k in range(2):
-        for m in range(slices):
-            nisa.nc_matmul(dst=psum[:, m, :], stationary=tiles[0][k], moving=tiles[1][k], accumulate=k > 0)
-    return psum.data, sum(a[k].T @ w[k] for k in range(2))
+        nisa.dma_copy(dst=wt[k], src=_nd(w[k]))
+        for m in range(2):
+            nisa.dma_copy(dst=at[k, m], src=_nd(a[k, m]))
+    for k, m, accumulate in order:
+        nisa.nc_matmul(dst=psum[:, m, :], stationary=at[k, m], moving=wt[k], accumulate=accumulate)
+    found = []
+    for m in range(2):
+        products = np.stack([(a[k, m].T @ w[k]).ravel() for k in range(2)], axis=1)
+        coefficients, *_ = np.linalg.lstsq(products, psum.data[:, m].ravel(), rcond=None)
+        assert np.abs(products @ coefficients - psum.data[:, m].ravel()).max() < 1e-2
+        found.append(tuple(np.round(coefficients).astype(int)))
+    return found
 
 
-def test_accumulating_into_psum_slices(patched_scope):
-    """Slices of whole banks are independent; accumulate=False on a part of a bank clears the rest of it, as on Trn2."""
+@pytest.mark.parametrize("free", [128, 256])
+@pytest.mark.parametrize("order,first,second", [  # what a Trn2 device returned for these programs (nki 0.5.0)
+    ([(0, 0, False), (0, 1, False)], (1, 0), (1, 0)),
+    ([(0, 0, False), (0, 1, False), (1, 0, True), (1, 1, True)], (0, 1), (1, 1)),
+    ([(0, 0, False), (0, 1, False), (1, 0, True)], (0, 1), (1, 0)),
+    ([(0, 0, False), (0, 1, False), (1, 1, True)], (1, 0), (1, 1)),
+    ([(0, 0, False), (1, 0, False), (0, 1, False), (1, 1, False)], (0, 1), (0, 1)),
+])
+def test_sums_in_two_slices_of_one_psum_bank(patched_scope, free, order, first, second):
     del patched_scope
-    got, expected = _psum_products(512, 2)
-    assert np.allclose(got[:, 0], expected, atol=1e-3) and np.allclose(got[:, 1], expected, atol=1e-3)
-    with pytest.raises(RuntimeError, match="complete PSUM initialization is not known"):
-        _psum_products(256, 2)
+    assert _psum_products(free, order) == [first, second]
+
+
+def test_sums_in_separate_psum_banks(patched_scope):
+    del patched_scope
+    turns = [(0, 0, False), (0, 1, False), (1, 0, True), (1, 1, True)]
+    assert _psum_products(512, turns) == [(1, 1), (1, 1)]
+    with pytest.raises(RuntimeError, match="complete PSUM initialization is not known"):  # leftovers of an earlier kernel on the device
+        _psum_products(512, [(0, 0, False), (0, 1, True)])
 
 
 def test_dma_copy_needs_equal_element_counts_only(patched_scope):
