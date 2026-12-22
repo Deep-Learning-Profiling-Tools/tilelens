@@ -1993,6 +1993,59 @@ def test_ndarray_use_before_write_is_rejected(patched_scope):
         nisa.tensor_copy(dst, src)
 
 
+def test_reshaped_and_older_views_share_the_written_state(patched_scope):
+    """A write through a reshape or a slice, or to the tile after the view was made, defines every view of the tile."""
+    del patched_scope
+    src = _nd(np.arange(128 * 32, dtype=np.float32).reshape(128, 4, 8))
+    tile = nl.ndarray(src.shape, dtype=nl.float32, buffer=nl.sbuf)
+    flat, part = tile.reshape((128, 32)), tile[:, 1, :]
+    out = b2.NDArray(shape=(128, 32), dtype=nl.float32, buffer="sbuf")
+    for view in (flat, part):
+        with pytest.raises(RuntimeError, match="Illegal IR, encountered undefined use"):
+            nisa.tensor_copy(dst=out[:, : view.shape[1]], src=view)
+    nisa.dma_copy(dst=tile, src=src)
+    nisa.tensor_copy(dst=out, src=flat)
+    assert np.array_equal(out.data, src.data.reshape(128, 32))
+    nisa.tensor_copy(dst=out[:, :8], src=part)
+    assert np.array_equal(out.data[:, :8], src.data[:, 1])
+
+    result = nl.ndarray(src.shape, dtype=nl.float32, buffer=nl.sbuf)
+    lines = result.reshape((128, 32))
+    for j in range(4):
+        nisa.tensor_copy(dst=lines[:, nl.ds(j * 8, 8)], src=tile[:, j, :])
+    stored = b2.NDArray(shape=src.shape, dtype=nl.float32, buffer="hbm")
+    nisa.dma_copy(dst=stored, src=result)
+    assert np.array_equal(stored.data, src.data)
+
+
+def test_view_methods_are_views_of_the_tile(patched_scope):
+    """permute, flatten_dims, reshape_dim, expand_dim and squeeze_dim share storage, and keep the partition dim."""
+    del patched_scope
+    values = np.arange(128 * 24, dtype=np.float32).reshape(128, 4, 6)
+    tile = nl.ndarray((128, 4, 6), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tile, src=_nd(values))
+    assert np.array_equal(tile.permute((0, 2, 1)).data, values.transpose(0, 2, 1))
+    assert np.array_equal(tile.flatten_dims(1, 2).data, values.reshape(128, 24))
+    assert np.array_equal(tile.reshape_dim(2, (2, -1)).data, values.reshape(128, 4, 2, 3))
+    assert tile.expand_dim(1).shape == (128, 1, 4, 6) and tile.expand_dim(1).squeeze_dim(1).shape == (128, 4, 6)
+    for view in (tile.permute((0, 2, 1)), tile.flatten_dims(1, 2), tile.expand_dim(3)):
+        assert np.shares_memory(view.data, tile.data) and view.partition_axis == 0
+    for call in (lambda: tile.permute((1, 0, 2)), lambda: tile.flatten_dims(0, 1), lambda: tile.squeeze_dim(1), lambda: tile.reshape_dim(0, (64, 2))):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_dma_transpose_reads_an_sbuf_tile(patched_scope):
+    """The source of dma_transpose may be a tile in HBM or SBUF."""
+    del patched_scope
+    values = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    tile = nl.ndarray((128, 64), dtype=nl.float32, buffer=nl.sbuf)
+    out = nl.ndarray((64, 128), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tile, src=_nd(values))
+    nisa.dma_transpose(dst=out, src=tile)
+    assert np.array_equal(out.data, values.T)
+
+
 def test_slice_writes_mark_parent_tensor_defined(patched_scope):
     """Slice writes should allow a later full-tensor read from the parent."""
     del patched_scope

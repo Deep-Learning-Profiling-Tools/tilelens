@@ -531,9 +531,11 @@ class Tracer(Client):
                     allocation = allocation._parent
                 output_axis = getattr(ret, "partition_axis", None)
                 allocation_axis = getattr(allocation, "partition_axis", None)
-                if output_axis is None and len(ret.shape) == 2:
+                # The first dim of an on-chip tile is its partition dim, whatever its rank.
+                on_chip = str(getattr(memory, "buffer", memory)) in ("sbuf", "psum")
+                if output_axis is None and (on_chip or len(ret.shape) == 2):
                     output_axis = 0
-                if allocation_axis is None and len(allocation.shape) == 2:
+                if allocation_axis is None and (on_chip or len(allocation.shape) == 2):
                     allocation_axis = 0
                 compute_attrs.update(
                     allocation_storage=_storage(allocation),

@@ -117,15 +117,28 @@ def _store(dst: NDArray, value: TensorOrScalar) -> NDArray:
     root = dst
     while isinstance(root._parent, NDArray):
         root = root._parent
-    if (root.buffer == 'psum' and dst.data.shape == root.data.shape and
-            dst.data.strides == root.data.strides and dst.data_ptr() == root.data_ptr()):
+    same_layout = dst.data.shape == root.data.shape and dst.data.strides == root.data.strides
+    reshaped = dst.data.size == root.data.size and dst.data.flags.c_contiguous and root.data.flags.c_contiguous
+    if root.buffer == 'psum' and (same_layout or reshaped) and dst.data_ptr() == root.data_ptr():
         root._nki_psum_fully_initialized = True
     return dst
 
 
+def _is_defined(value: NDArray) -> bool:
+    """Whether a tensor, or a tensor it is a view of, has been written.
+
+    A view can be older than the write: `flat = tile.reshape(...)` before a loop that loads `tile`."""
+    node: Any = value
+    while isinstance(node, NDArray):
+        if node._defined:
+            return True
+        node = node._parent
+    return False
+
+
 def _tensor_value(value: TensorOrScalar | None) -> TensorOrScalar | None:
     """Unwrap NDArray inputs and validate they are initialized."""
-    if isinstance(value, NDArray) and not value._defined:
+    if isinstance(value, NDArray) and not _is_defined(value):
         raise RuntimeError(_ERR_UNDEFINED_USE)
     return value.data if isinstance(value, NDArray) else value
 
@@ -406,13 +419,51 @@ class NDArray:
         return self
 
     def reshape(self, *args: Any, **kwargs: Any) -> NDArray:
-        """Return a reshaped tensor view."""
+        """Return a reshaped view of the same storage: a write through either is a write to both."""
+        return self._view(self.data.reshape(*args), **kwargs)
+
+    def _view(self, data: ArrayLike, **kwargs: Any) -> NDArray:
         return NDArray(
-            value=self.data.reshape(*args),
+            value=data,
             buffer=self.buffer,
             partition_axis=kwargs.pop("partition_axis", None),
-            **kwargs,
+            **{"parent": self, "defined": self._defined, **kwargs},
         )
+
+    def _require_not_partition(self, dim: int, op: str) -> None:
+        _require(self.buffer not in ("sbuf", "psum") or dim != 0,
+                 f"Cannot {op} partition dim (dim 0) for on-chip tensors")
+
+    def permute(self, dims: tuple[int, ...]) -> NDArray:
+        """Return a view with reordered dimensions; the partition dim stays first."""
+        _require(sorted(dims) == list(range(self.data.ndim)), f"permute: {dims} is not a permutation")
+        _require(self.buffer not in ("sbuf", "psum") or dims[0] == 0, "Partition dim must stay at position 0")
+        return self._view(self.data.transpose(dims))
+
+    def expand_dim(self, dim: int) -> NDArray:
+        """Return a view with a new dimension of size 1 at `dim`."""
+        self._require_not_partition(dim, "expand_dim")
+        return self._view(self.data.reshape(*self.data.shape[:dim], 1, *self.data.shape[dim:]))
+
+    def squeeze_dim(self, dim: int) -> NDArray:
+        """Return a view without dimension `dim`, which must have size 1."""
+        self._require_not_partition(dim, "squeeze_dim")
+        _require(self.data.shape[dim] == 1, f"Can only squeeze size-1 dims, got {self.data.shape[dim]}")
+        return self._view(self.data.reshape(*self.data.shape[:dim], *self.data.shape[dim + 1:]))
+
+    def reshape_dim(self, dim: int, shape: tuple[int, ...]) -> NDArray:
+        """Return a view with dimension `dim` split into `shape` (one size may be -1)."""
+        _require(self.buffer not in ("sbuf", "psum") or dim > 0 or len(shape) == 1, "Partition dim cannot be reshaped")
+        size, known = self.data.shape[dim], int(np.prod([d for d in shape if d != -1]))
+        shape = tuple(size // known if d == -1 else int(d) for d in shape)
+        _require(int(np.prod(shape)) == size, f"reshape_dim: {shape} does not hold {size} elements")
+        return self._view(self.data.reshape(*self.data.shape[:dim], *shape, *self.data.shape[dim + 1:]))
+
+    def flatten_dims(self, start_dim: int, end_dim: int) -> NDArray:
+        """Return a view with dimensions `start_dim` to `end_dim` (inclusive) merged."""
+        self._require_not_partition(start_dim, "flatten")
+        merged = int(np.prod(self.data.shape[start_dim:end_dim + 1]))
+        return self._view(self.data.reshape(*self.data.shape[:start_dim], merged, *self.data.shape[end_dim + 1:]))
 
     def __neg__(self) -> "NDArray":
         raise TypeError("cannot negate values of this type")
@@ -945,11 +996,11 @@ def dma_transpose(
     oob_mode: Any = nisa.oob_mode.error,
     name: str | None = None,
 ) -> NDArray:
-    """Transpose one HBM tile into SBUF using the DMA-transpose path."""
+    """Transpose one HBM or SBUF tile into SBUF using the DMA-transpose path."""
     del priority, dge_mode, oob_mode, name
     _require(
-        _buffer_name(src) == "hbm" and _buffer_name(dst) == "sbuf",
-        "dma_transpose requires HBM -> SBUF, received "
+        _buffer_name(src) in ("hbm", "sbuf") and _buffer_name(dst) == "sbuf",
+        "dma_transpose requires HBM or SBUF -> SBUF, received "
         f"src buffer {_buffer_name(src)} and dst buffer {_buffer_name(dst)}",
     )
     source = _array(src)
