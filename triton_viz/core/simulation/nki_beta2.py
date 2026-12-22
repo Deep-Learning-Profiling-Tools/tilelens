@@ -661,6 +661,36 @@ def nc_transpose(
     return _store(dst, transposed.reshape(dst.shape))
 
 
+def _same_region(mask: ArrayLike, root: NDArray, view: NDArray) -> ArrayLike:
+    """The part of `mask` (one entry per element of `root`) that `view` covers."""
+    item, steps = root.data.itemsize, view.data.strides
+    offset = view.data_ptr() - root.data_ptr()
+    base = np.ascontiguousarray(root.data)
+    assert base.strides == root.data.strides and offset % item == 0
+    return np.lib.stride_tricks.as_strided(mask.reshape(-1)[offset // item:], view.data.shape, tuple(step // item for step in steps))
+
+
+def _reset_psum_banks(root: NDArray, dst: NDArray) -> None:
+    """accumulate=False clears every 2 KB PSUM bank it touches, not only the destination slice.
+
+    Measured on Trn2 (2026-12-22): two products reset one by one in slices of 128 or 256 fp32 elements of one bank give wrong sums; in
+    slices of 512, in separate tiles, or with accumulate=None they are right."""
+    if root.data.ndim < 2 or not root.data.flags.c_contiguous:
+        return
+    if getattr(root, "_nki_psum_written", None) is None:
+        root._nki_psum_written = np.zeros(root.data.shape, dtype=bool)
+    touched = np.zeros(root.data.shape, dtype=bool)
+    _same_region(touched, root, dst)[...] = True
+    bank = max(1, 2048 // root.data.itemsize)
+    lanes, values = touched.reshape(touched.shape[0], -1), root.data.reshape(root.data.shape[0], -1)
+    written = root._nki_psum_written.reshape(touched.shape[0], -1)
+    for start in range(0, lanes.shape[1], bank):
+        if lanes[:, start:start + bank].any() and not lanes[:, start:start + bank].all():
+            values[:, start:start + bank] = 0
+            written[:, start:start + bank] = False
+    _same_region(root._nki_psum_written, root, dst)[...] = True
+
+
 def nc_matmul(
     dst: NDArray,
     stationary: NDArray,
@@ -767,12 +797,15 @@ def nc_matmul(
             )
     _require(accumulate is None or type(accumulate) is bool,
              f"nc_matmul accumulate must be bool or None, received {accumulate!r}")
-    if accumulate is True:
-        root = dst
-        while isinstance(root._parent, NDArray):
-            root = root._parent
-        if not getattr(root, '_nki_psum_fully_initialized', False):
+    root = dst
+    while isinstance(root._parent, NDArray):
+        root = root._parent
+    if accumulate is True and not getattr(root, '_nki_psum_fully_initialized', False):
+        written = getattr(root, '_nki_psum_written', None)
+        if written is None or not _same_region(written, root, dst).all():
             raise RuntimeError(_ERR_UNDEFINED_USE + ': complete PSUM initialization is not known')
+    if accumulate is False:
+        _reset_psum_banks(root, dst)
     result = _cast_value((stationary_value.T @ moving_value.reshape(moving_par, moving_free)).reshape(dst.shape), dst.dtype)
     value = result if accumulate is False else np.asarray(dst.data) + result
     stored = _store(dst, value)

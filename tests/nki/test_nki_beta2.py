@@ -2082,6 +2082,29 @@ def test_ndarray_sbuf_psum_partition_index_is_rejected(buffer):
     assert np.array_equal(tensor[:, 0].data, tensor.data[:, 0])
 
 
+def _psum_products(free, slices):
+    rng = np.random.default_rng(0)
+    a, w = rng.normal(size=(2, 128, 128)).astype(np.float32), rng.normal(size=(2, 128, free)).astype(np.float32)
+    psum = nl.ndarray((128, slices, free), dtype=nl.float32, buffer=nl.psum)
+    tiles = [[nl.ndarray((128, n), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)] for n in (128, free)]
+    for k in range(2):
+        nisa.dma_copy(dst=tiles[0][k], src=_nd(a[k]))
+        nisa.dma_copy(dst=tiles[1][k], src=_nd(w[k]))
+    for k in range(2):
+        for m in range(slices):
+            nisa.nc_matmul(dst=psum[:, m, :], stationary=tiles[0][k], moving=tiles[1][k], accumulate=k > 0)
+    return psum.data, sum(a[k].T @ w[k] for k in range(2))
+
+
+def test_accumulating_into_psum_slices(patched_scope):
+    """Slices of whole banks are independent; accumulate=False on a part of a bank clears the rest of it, as on Trn2."""
+    del patched_scope
+    got, expected = _psum_products(512, 2)
+    assert np.allclose(got[:, 0], expected, atol=1e-3) and np.allclose(got[:, 1], expected, atol=1e-3)
+    with pytest.raises(RuntimeError, match="complete PSUM initialization is not known"):
+        _psum_products(256, 2)
+
+
 def test_dma_copy_needs_equal_element_counts_only(patched_scope):
     """A DMA may change rank and layout: data move in row-major order. Checked on Trn2 with 13 kernels (2026-12-22)."""
     del patched_scope
