@@ -924,22 +924,6 @@ class SubOp:
         return f"SubOp({self.name})"
 
 
-def _contiguous_block_copy(dst: NDArray, src: NDArray) -> bool:
-    """A reshaping DMA the compiler accepts: one side is a contiguous HBM block, the other a 2-D SBUF
-    tile, with equal element counts; data moves in row-major (partition-major) order. Verified on
-    device for agent kernels (e.g. an HBM (256, 128) block into a (128, 256) tile). Other reshapes,
-    such as splitting a tile's free dimension, stay rejected."""
-    if int(np.prod(dst.shape)) != int(np.prod(src.shape)):
-        return False
-    pairs = ((src, dst), (dst, src))
-    for hbm, sbuf in pairs:
-        if _buffer_name(hbm) == "hbm" and _buffer_name(sbuf) == "sbuf" and len(sbuf.shape) == 2:
-            data = getattr(hbm, "data", None)
-            if data is not None and getattr(data, "flags", None) is not None and data.flags["C_CONTIGUOUS"]:
-                return True
-    return False
-
-
 def dma_copy(
     dst: NDArray,
     src: NDArray,
@@ -966,18 +950,9 @@ def dma_copy(
         f"src buffer {_buffer_name(src)} and dst buffer {_buffer_name(dst)}",
     )
     src_value = _array(src)
-    from triton_viz.core.simulation.nki_isa_contracts import checks_enabled
-
-    # The installed SDK validates equal element counts for direct DMA, allowing
-    # rank/layout changes. Preserve the historical shape restriction by default.
-    compatible = (dst.data.size == src.data.size if checks_enabled()
-                  else dst.shape == src.shape or _contiguous_block_copy(dst, src))
-    _require(
-        compatible,
-        f"{_ERR_AP_MISMATCH}: dst shape {dst.shape}, src shape {src.shape}",
-    )
-    if checks_enabled():
-        src_value = src_value.reshape(dst.shape)
+    # The SDK asks for equal element counts: a DMA may change rank and layout.
+    _require(dst.data.size == src.data.size, f"{_ERR_AP_MISMATCH}: dst shape {dst.shape}, src shape {src.shape}")
+    src_value = src_value.reshape(dst.shape)
     if dst_rmw_op is None:
         return _store(dst, src_value.reshape(dst.shape))
     _require(

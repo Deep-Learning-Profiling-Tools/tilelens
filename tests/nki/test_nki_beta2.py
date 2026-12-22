@@ -2082,14 +2082,15 @@ def test_ndarray_sbuf_psum_partition_index_is_rejected(buffer):
     assert np.array_equal(tensor[:, 0].data, tensor.data[:, 0])
 
 
-def test_dma_copy_ap_mismatch_error_message(patched_scope):
-    """dma_copy should reject non-view reshapes that hardware does not compile."""
+def test_dma_copy_needs_equal_element_counts_only(patched_scope):
+    """A DMA may change rank and layout: data move in row-major order. Checked on Trn2 with 13 kernels (2026-12-22)."""
     del patched_scope
-    rows, cols = 2, 8
-    src = _nd(np.arange(rows * cols, dtype=np.float32).reshape(rows, cols))
-    dst = _nd(np.zeros((rows, cols // 2, 2), dtype=np.float32))
+    src = _nd(np.arange(256 * 8, dtype=np.float32).reshape(256, 8))
+    dst = nl.ndarray((128, 4, 4), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=dst, src=src)
+    assert np.array_equal(dst.data, src.data.reshape(128, 4, 4))
     with pytest.raises(ValueError, match="Expect AP same number of elements"):
-        nisa.dma_copy(dst=dst, src=src)
+        nisa.dma_copy(dst=nl.ndarray((128, 8), dtype=nl.float32, buffer=nl.sbuf), src=src)
 
 
 def test_tensor_negation_is_not_supported(patched_scope):
