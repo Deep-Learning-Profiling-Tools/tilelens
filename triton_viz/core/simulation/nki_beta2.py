@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import math
+import os
 from collections.abc import Callable
 from typing import Any, Optional, TypeAlias, cast
 
@@ -1333,6 +1334,61 @@ def tensor_scalar(
     return tagged
 
 
+def scalar_tensor_tensor(
+    dst: NDArray,
+    data: NDArray,
+    op0: SubOp,
+    operand0: TensorOrScalar,
+    op1: SubOp,
+    operand1: NDArray,
+    reverse0: bool = False,
+    reverse1: bool = False,
+    name: str | None = None,
+) -> NDArray:
+    """Compute ``(data <op0> operand0) <op1> operand1`` in one VectorE instruction.
+
+    Args:
+        dst: Destination tensor for the computed output.
+        data: Source tensor operand.
+        op0: Patched arithmetic operator token used with ``operand0``.
+        operand0: Python number or one element per partition.
+        op1: Patched arithmetic operator token used with ``operand1``.
+        operand1: Tensor operand with the size of ``data``.
+        reverse0: Whether ``operand0`` is the left operand of ``op0``.
+        reverse1: Whether ``operand1`` is the left operand of ``op1``.
+        name: Optional kernel op name retained for API parity.
+    """
+    for op in (op0, op1):
+        _require(isinstance(op, SubOp) and not op.bitwise, f"scalar_tensor_tensor needs arithmetic operators, received {op}")
+    _require(isinstance(operand1, NDArray), "scalar_tensor_tensor operand1 must be a tile; use tensor_scalar for two scalar operands")
+    _require(
+        not (_buffer_name(data) == "psum" and _buffer_name(operand1) == "psum"),
+        "scalar_tensor_tensor cannot read data and operand1 both from PSUM",
+    )
+    sizes = [_partition_and_free(tile) for tile in (dst, data, operand1)]
+    _require(
+        sizes[0] == sizes[1] == sizes[2],
+        f"scalar_tensor_tensor needs dst, data and operand1 of one size, received pf {sizes}",
+    )
+    result = _array(data)
+    scalar = operand0
+    if isinstance(operand0, NDArray):
+        scalar = _array(operand0)
+        _require(
+            scalar.shape[0] == result.shape[0] and scalar.size == scalar.shape[0],
+            f"operand0 must have one element per partition, received shape {scalar.shape}",
+        )
+    scalar = _broadcast_tensor_scalar_operand(result, scalar)
+    result = _array(op0.run(*(scalar, result) if reverse0 else (result, scalar)))
+    other = _array(operand1).reshape(result.shape)
+    result = _array(op1.run(*(other, result) if reverse1 else (result, other)))
+    tagged = _store(dst, result.reshape(dst.shape))
+    tagged._nki_api = f"{op0.name}_{op1.name}"
+    tagged._nki_engine = "vector"
+    tagged._nki_inputs = tuple(item for item in (data, operand0, operand1) if isinstance(item, NDArray))
+    return tagged
+
+
 def activation(
     dst: NDArray,
     op: SubOp,
@@ -1470,7 +1526,8 @@ class Builder:
         """
         self.grid_dims = tuple(grid_dims) if grid_dims is not None else (1,)
         self.grid_idx = [0] * len(self.grid_dims)
-        self.nc_version = nisa.nc_version.gen2
+        # The part being simulated (tools/nki_cost_model.law_device reads the same variable).
+        self.nc_version = nisa.nc_version.gen3 if os.environ.get("NKI_SIM_TARGET") == "trn2" else nisa.nc_version.gen2
         self.fn = None
         self.reset_scalar_state()
 
@@ -1566,6 +1623,7 @@ def nki_patch_lang(scope: Any = None) -> None:
     set_attr(nisa, "dma_transpose", dma_transpose)
     set_attr(nisa, "tensor_copy", tensor_copy)
     set_attr(nisa, "tensor_tensor", tensor_tensor)
+    set_attr(nisa, "scalar_tensor_tensor", scalar_tensor_tensor)
     set_attr(nisa, "tensor_reduce", tensor_reduce)
     set_attr(nisa, "tensor_scalar", tensor_scalar)
     set_attr(nisa, "memset", memset)
@@ -1579,7 +1637,7 @@ def nki_patch_lang(scope: Any = None) -> None:
         for operation in (
             "nc_matmul", "nc_transpose", "nc_n_gather", "iota", "activation", "exponential", "reciprocal",
             "dma_copy", "dma_transpose", "tensor_copy", "tensor_tensor",
-            "tensor_reduce", "tensor_scalar",
+            "tensor_reduce", "tensor_scalar", "scalar_tensor_tensor",
         ):
             set_attr(nisa, operation, checked_operation(operation, getattr(nisa, operation)))
 
